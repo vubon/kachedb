@@ -15,8 +15,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use config::ServerConfig;
-use kachedb_net::{AcceptDispatcher, create_dispatch_channels};
-use kachedb_shm::ShmChannel;
+use kachedb_kv::{KvCacheOrchestrator, KvOrchestratorConfig};
+use kachedb_net::{AcceptDispatcher, KvUnixControlServer, create_dispatch_channels};
+use kachedb_shm::{KvShmArenaConfig, KvShmArenaManager, ShmChannel};
 
 fn main() {
     // Process-wide fail-stop: unexpected worker thread panics abort immediately to prevent dangling slab memory
@@ -79,11 +80,16 @@ fn main() {
     println!("   └─ Connection Dispatch: Accept-Dispatch (round-robin crossbeam channels)");
     println!("   └─ Max Clients:        {}", config.maxclients);
     println!(
-        "   └─ POSIX SHM IPC:      {}",
-        if config.shm_enabled {
-            "Enabled (/dev/shm)"
+        "   └─ KV Offload SHM:     {}",
+        if config.kv.kv_cache_enabled {
+            format!(
+                "Enabled (dir: {}, ram: {} MB, sock: {})",
+                config.kv.kv_shm_dir.display(),
+                config.kv.kv_ram_max_mb,
+                config.kv.kv_unix_socket_path.display()
+            )
         } else {
-            "Disabled"
+            "Disabled (0 /dev/shm files)".to_string()
         }
     );
     #[cfg(target_os = "linux")]
@@ -174,10 +180,68 @@ fn main() {
     // Handle SIGINT (Ctrl+C) and SIGTERM gracefully
     register_shutdown_handler(shutdown.clone());
 
-    // Clean up any orphaned POSIX SHM regions from previous unclean shutdowns
-    if config.shm_enabled {
-        cleanup_stale_shm(config.num_workers);
-    }
+    // Opt-in KV-cache SHM arenas and dedicated AF_UNIX control plane (`BR1.1`, `BR1.2`, `BR1.3`).
+    // Disabling KV offload skips its arenas and capacity checks independently of legacy SHM.
+    let kv_ctrl_handle = if config.kv.kv_cache_enabled {
+        let arena_cfg = KvShmArenaConfig {
+            instance_id: config.kv.instance_id.clone(),
+            shm_dir: config.kv.kv_shm_dir.clone(),
+            ram_max_mb: config.kv.kv_ram_max_mb,
+            class_weights: config.kv.kv_ram_class_weights.as_array(),
+            high_watermark: config.kv.kv_ram_high_watermark,
+            low_watermark: config.kv.kv_ram_low_watermark,
+            promotion_reserve_pct: config.kv.kv_ram_promotion_reserve_pct,
+            nvme_active: false,
+        };
+        let arena_mgr = match KvShmArenaManager::create(arena_cfg) {
+            Ok(mgr) => Arc::new(mgr),
+            Err(err) => {
+                eprintln!(
+                    "FATAL: KV shared-memory arena initialization failed ({}): {err}",
+                    config.kv.kv_shm_dir.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        let orch_cfg = KvOrchestratorConfig {
+            metadata_max_bytes: (config.kv.kv_metadata_max_mb as u64).saturating_mul(1024 * 1024),
+            max_sessions: config.kv.kv_max_sessions,
+            max_active_leases: config.kv.kv_max_active_leases,
+            lease_ttl_ms: config.kv.kv_lease_ttl_ms,
+        };
+        let orchestrator = Arc::new(KvCacheOrchestrator::new(arena_mgr, orch_cfg));
+        let unix_server =
+            match KvUnixControlServer::bind(&config.kv.kv_unix_socket_path, orchestrator) {
+                Ok(srv) => srv,
+                Err(err) => {
+                    eprintln!(
+                        "FATAL: KV AF_UNIX control socket initialization failed ({}): {err}",
+                        config.kv.kv_unix_socket_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            };
+        let kv_shutdown = shutdown.clone();
+        match thread::Builder::new()
+            .name("kachedb-kv-ctrl".to_string())
+            .spawn(move || {
+                if let Err(err) = unix_server.run(kv_shutdown.clone()) {
+                    log::error!("kachedb-kv-ctrl terminated with error: {err}");
+                    if !kv_shutdown.load(Ordering::Relaxed) {
+                        eprintln!("FATAL: kachedb-kv-ctrl terminated unexpectedly: {err}");
+                        std::process::abort();
+                    }
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("FATAL: failed to spawn kachedb-kv-ctrl thread: {err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
 
     let enc_config = config.snapshot_encryption_config();
 
@@ -228,6 +292,22 @@ fn main() {
     let shutdown_barrier = Arc::new(kachedb_net::ShutdownBarrier::new());
     let mut worker_handles = Vec::with_capacity(config.num_workers);
 
+    // Legacy worker channels use fixed names. Clear stale objects before any worker
+    // opens one, independently of KV arenas and their per-boot filenames.
+    if config.shm_enabled {
+        for core_id in 0..config.num_workers {
+            if let Ok(name) = std::ffi::CString::new(format!("/kachedb_{core_id}")) {
+                // SAFETY: name is a valid, NUL-terminated POSIX SHM name.
+                if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        log::warn!("Failed to unlink stale legacy SHM {name:?}: {err}");
+                    }
+                }
+            }
+        }
+    }
+
     // Spawn worker threads (accept-dispatch mode)
     for (core_id, (receiver, pool)) in receivers.into_iter().zip(recovery_pools.0).enumerate() {
         let shutdown_worker = shutdown.clone();
@@ -244,25 +324,19 @@ fn main() {
         let handle = thread::Builder::new()
             .name(format!("kachedb-worker-{}", core_id))
             .spawn(move || {
-                // Initialize core-local POSIX SHM channel if enabled
-                let _shm_channel = if shm_enabled {
-                    let shm_name = format!("kachedb_{core_id}");
-                    match ShmChannel::create(&shm_name, 1024) {
-                        Ok(ch) => {
-                            log::info!("Worker [{core_id}]: created POSIX SHM region '{shm_name}'");
-                            Some(ch)
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "Worker [{core_id}]: failed to create SHM region '{shm_name}': {e}"
-                            );
+                // Keep legacy KACH channels available when the existing SHM mode is enabled.
+                let _legacy_shm_channel = if shm_enabled {
+                    let name = format!("kachedb_{core_id}");
+                    match ShmChannel::create(&name, 1024) {
+                        Ok(channel) => Some(channel),
+                        Err(error) => {
+                            log::warn!("Worker [{core_id}]: failed to create legacy SHM {name}: {error}");
                             None
                         }
                     }
                 } else {
                     None
                 };
-
                 let mut worker = kachedb_net::WorkerThread::with_channel_and_pool(
                     core_id as u16,
                     pool,
@@ -311,8 +385,11 @@ fn main() {
     println!("🚀 KacheDB is ready to accept Redis & LLM tensor connections!");
 
     // Shutdown orchestration:
-    // 1. Wait for accept-dispatcher to exit (no new incoming connections)
+    // 1. Wait for accept-dispatcher and KV AF_UNIX control plane to exit
     let _ = accept_handle.join();
+    if let Some(handle) = kv_ctrl_handle {
+        let _ = handle.join();
+    }
     log::info!("AcceptDispatcher: shut down, no new connections accepted");
 
     // 2. Stop the background snapshot worker thread so no async save collides
@@ -373,10 +450,6 @@ fn main() {
 
     // 7. Flush and stop AOF writer if enabled
     let aof_result = aof_writer.map(|mut aof| aof.stop()).transpose();
-
-    if config.shm_enabled {
-        cleanup_stale_shm(config.num_workers);
-    }
 
     if let Err(error) = aof_result {
         eprintln!("AOF shutdown failed: {error}");
@@ -445,22 +518,4 @@ fn register_shutdown_handler(shutdown: Arc<AtomicBool>) {
             }
         })
         .expect("failed to spawn signal watcher thread");
-}
-
-fn cleanup_stale_shm(num_workers: usize) {
-    for core_id in 0..num_workers {
-        let shm_name = format!("kachedb_{core_id}");
-        cfg_if::cfg_if! {
-            if #[cfg(target_os = "linux")] {
-                let path = format!("/dev/shm/{shm_name}");
-                let _ = std::fs::remove_file(&path);
-            } else {
-                use std::ffi::CString;
-                let full_name = format!("/{shm_name}");
-                if let Ok(c) = CString::new(full_name) {
-                    unsafe { libc::shm_unlink(c.as_ptr()) };
-                }
-            }
-        }
-    }
 }

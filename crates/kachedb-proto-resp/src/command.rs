@@ -4,6 +4,18 @@ use crate::error::RespError;
 use crate::frame::Frame;
 use smallvec::SmallVec;
 
+/// Maximum keys or slots permitted in one KV control command (`C-03`).
+pub const MAX_KV_BATCH_ITEMS: usize = 256;
+
+/// Per-group commit tuple decoded from `KVCOMMIT` (`C-03`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct KvCommitGroupArg {
+    pub write_lease_id: u64,
+    pub layer_group_id: u16,
+    pub payload_bytes: u32,
+    pub crc32: u32,
+}
+
 /// A single vector item in a `VADD_BATCH` command.
 #[derive(Debug, PartialEq, Clone)]
 pub struct BatchVectorItem<'a> {
@@ -170,6 +182,77 @@ pub enum Command<'a> {
         pattern: Option<&'a [u8]>,
         count: Option<usize>,
     },
+    /// `KVHELLO <proto_ver> <session_id> <ns>`
+    KvHello {
+        proto_ver: u8,
+        session_id: &'a [u8],
+        namespace: &'a [u8],
+    },
+    /// `KVALLOC <session_id> <client_op_id> <ns> <size_class> <count>`
+    KvAlloc {
+        session_id: &'a [u8],
+        client_op_id: u64,
+        namespace: &'a [u8],
+        size_class: u8,
+        count: usize,
+    },
+    /// `KVCOMMIT <session_id> <client_op_id> <ns> <key_version> <logical_key_digest> <expected_groups> <manifest_meta_bytes> <group_count> [<write_lease_id> <layer_group_id> <payload_bytes> <crc32> ...]`
+    KvCommit {
+        session_id: &'a [u8],
+        client_op_id: u64,
+        namespace: &'a [u8],
+        key_version: u8,
+        logical_key_digest: [u8; 32],
+        expected_groups: u16,
+        manifest_meta_bytes: &'a [u8],
+        groups: Vec<KvCommitGroupArg>,
+    },
+    /// `KVABORT <session_id> <ns> <quiesced_flag> <write_lease_id...>`
+    KvAbort {
+        session_id: &'a [u8],
+        namespace: &'a [u8],
+        quiesced: bool,
+        write_lease_ids: Vec<u64>,
+    },
+    /// `KVLEASE <session_id> <client_op_id> <ns> <key_version> <expected_prev_digest> <expected_start_pos> <logical_key_digest...>`
+    KvLease {
+        session_id: &'a [u8],
+        client_op_id: u64,
+        namespace: &'a [u8],
+        key_version: u8,
+        expected_prev_digest: [u8; 32],
+        expected_start_pos: u64,
+        logical_key_digests: Vec<[u8; 32]>,
+    },
+    /// `KVHANDOFF <to_worker_session_id> <client_op_id> <ns> <from_session_id> <read_lease_id...>`
+    KvHandoff {
+        to_worker_session_id: &'a [u8],
+        client_op_id: u64,
+        namespace: &'a [u8],
+        from_session_id: &'a [u8],
+        read_lease_ids: Vec<u64>,
+    },
+    /// `KVRELEASE <session_id> <ns> <read_lease_id...>`
+    KvRelease {
+        session_id: &'a [u8],
+        namespace: &'a [u8],
+        read_lease_ids: Vec<u64>,
+    },
+    /// `KVRECOVER <session_id> <client_op_id>`
+    KvRecover {
+        session_id: &'a [u8],
+        client_op_id: u64,
+    },
+    /// `KVRELEASE_OP <session_id> <client_op_id> <quiesced_flag>`
+    KvReleaseOp {
+        session_id: &'a [u8],
+        client_op_id: u64,
+        quiesced: bool,
+    },
+    /// `KVGOODBYE <session_id>` retires an idle session.
+    KvGoodbye { session_id: &'a [u8] },
+    /// Unix-only Tier-3/admin KV verbs (`KVPREFETCH`, `KVSTATUS`, `KVADMIN`) recognized for TCP isolation (`BR1.3`).
+    KvReservedVerb { verb: &'a [u8] },
     /// `FLUSHDB`
     FlushDb,
     /// `FLUSHALL`
@@ -276,6 +359,11 @@ pub(super) fn decode_inline(line: &[u8], consumed: usize) -> ParsedCommandFrame<
                     decode_bgrewriteaof(parts.next().is_some()),
                     consumed,
                 )))
+            } else if is_kv_unix_only_verb(cmd_name) {
+                Ok(Some((
+                    Ok(Command::KvReservedVerb { verb: cmd_name }),
+                    consumed,
+                )))
             } else {
                 Ok(Some((Ok(Command::Unknown { name: cmd_name }), consumed)))
             }
@@ -283,6 +371,344 @@ pub(super) fn decode_inline(line: &[u8], consumed: usize) -> ParsedCommandFrame<
             Err(RespError::EmptyCommand)
         }
     }
+}
+
+/// Returns `true` if `cmd_name` (case-insensitive ASCII) is any shared-memory KV control verb
+/// forbidden on TCP (`BR1.3`).
+pub fn is_kv_unix_only_verb(cmd_name: &[u8]) -> bool {
+    cmd_name.eq_ignore_ascii_case(b"KVHELLO")
+        || cmd_name.eq_ignore_ascii_case(b"KVALLOC")
+        || cmd_name.eq_ignore_ascii_case(b"KVCOMMIT")
+        || cmd_name.eq_ignore_ascii_case(b"KVABORT")
+        || cmd_name.eq_ignore_ascii_case(b"KVLEASE")
+        || cmd_name.eq_ignore_ascii_case(b"KVHANDOFF")
+        || cmd_name.eq_ignore_ascii_case(b"KVRELEASE")
+        || cmd_name.eq_ignore_ascii_case(b"KVRECOVER")
+        || cmd_name.eq_ignore_ascii_case(b"KVRELEASE_OP")
+        || cmd_name.eq_ignore_ascii_case(b"KVGOODBYE")
+        || cmd_name.eq_ignore_ascii_case(b"KVPREFETCH")
+        || cmd_name.eq_ignore_ascii_case(b"KVSTATUS")
+        || cmd_name.eq_ignore_ascii_case(b"KVADMIN")
+}
+
+/// Inspects a complete raw RESP or inline wire frame and returns `true` if its command verb
+/// is a Unix-only KV control verb (`BR1.3`). Used on TCP to return `-ERR kv_tcp_forbidden`
+/// even when command-level argument validation failed (e.g. malformed `KVALLOC foo`).
+pub fn raw_frame_is_kv_unix_only(frame: &[u8]) -> bool {
+    if frame.starts_with(b"*") {
+        let Some(first_eol) = frame.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let rest = &frame[first_eol + 2..];
+        if let Some(after_dollar) = rest.strip_prefix(b"$") {
+            let Some(len_eol) = after_dollar.windows(2).position(|w| w == b"\r\n") else {
+                return false;
+            };
+            let Ok(len_str) = std::str::from_utf8(&after_dollar[..len_eol]) else {
+                return false;
+            };
+            let Ok(len) = len_str.parse::<usize>() else {
+                return false;
+            };
+            let data_start = len_eol + 2;
+            return after_dollar
+                .get(data_start..data_start.saturating_add(len))
+                .is_some_and(is_kv_unix_only_verb);
+        }
+        if let Some(after_plus) = rest.strip_prefix(b"+") {
+            let Some(eol) = after_plus.windows(2).position(|w| w == b"\r\n") else {
+                return false;
+            };
+            return is_kv_unix_only_verb(&after_plus[..eol]);
+        }
+        false
+    } else {
+        let line_end = frame
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .unwrap_or(frame.len());
+        frame[..line_end]
+            .split(|&b| b == b' ' || b == b'\t')
+            .find(|p| !p.is_empty())
+            .is_some_and(is_kv_unix_only_verb)
+    }
+}
+
+fn parse_kv_u64(raw: &[u8]) -> Result<u64, RespError> {
+    let s = std::str::from_utf8(raw).map_err(|_| RespError::InvalidInteger)?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RespError::InvalidInteger);
+    }
+    s.parse::<u64>().map_err(|_| RespError::InvalidInteger)
+}
+
+fn parse_kv_u32(raw: &[u8]) -> Result<u32, RespError> {
+    let v = parse_kv_u64(raw)?;
+    u32::try_from(v).map_err(|_| RespError::InvalidInteger)
+}
+
+fn parse_kv_u16(raw: &[u8]) -> Result<u16, RespError> {
+    let v = parse_kv_u64(raw)?;
+    u16::try_from(v).map_err(|_| RespError::InvalidInteger)
+}
+
+fn parse_kv_u8(raw: &[u8]) -> Result<u8, RespError> {
+    let v = parse_kv_u64(raw)?;
+    u8::try_from(v).map_err(|_| RespError::InvalidInteger)
+}
+
+fn parse_kv_flag(raw: &[u8]) -> Result<bool, RespError> {
+    match raw {
+        b"0" => Ok(false),
+        b"1" => Ok(true),
+        _ => Err(RespError::SyntaxError),
+    }
+}
+
+fn parse_kv_digest32(raw: &[u8]) -> Result<[u8; 32], RespError> {
+    if raw.len() != 32 {
+        return Err(RespError::KvProtocolError("kv_invalid_key".into()));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(raw);
+    Ok(out)
+}
+
+fn parse_kv_command_raw<'a>(args: &[&'a [u8]]) -> Option<Result<Command<'a>, RespError>> {
+    let cmd_name = args[0];
+    if cmd_name.eq_ignore_ascii_case(b"KVHELLO") {
+        return Some((|| {
+            if args.len() != 4 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVHELLO".into(),
+                });
+            }
+            let proto_ver = parse_kv_u8(args[1])?;
+            Ok(Command::KvHello {
+                proto_ver,
+                session_id: args[2],
+                namespace: args[3],
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVALLOC") {
+        return Some((|| {
+            if args.len() != 6 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVALLOC".into(),
+                });
+            }
+            let client_op_id = parse_kv_u64(args[2])?;
+            let size_class = parse_kv_u8(args[4])?;
+            let count_u64 = parse_kv_u64(args[5])?;
+            let count = usize::try_from(count_u64)
+                .map_err(|_| RespError::KvProtocolError("kv_batch_limit_exceeded".into()))?;
+            if count == 0 || count > MAX_KV_BATCH_ITEMS {
+                return Err(RespError::KvProtocolError("kv_batch_limit_exceeded".into()));
+            }
+            Ok(Command::KvAlloc {
+                session_id: args[1],
+                client_op_id,
+                namespace: args[3],
+                size_class,
+                count,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVCOMMIT") {
+        return Some((|| {
+            if args.len() < 9 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVCOMMIT".into(),
+                });
+            }
+            let client_op_id = parse_kv_u64(args[2])?;
+            let key_version = parse_kv_u8(args[4])?;
+            let logical_key_digest = parse_kv_digest32(args[5])?;
+            let expected_groups = parse_kv_u16(args[6])?;
+            let manifest_meta_bytes = args[7];
+            let group_count = usize::try_from(parse_kv_u64(args[8])?)
+                .map_err(|_| RespError::KvProtocolError("kv_batch_limit_exceeded".into()))?;
+            if group_count == 0 || group_count > MAX_KV_BATCH_ITEMS {
+                return Err(RespError::KvProtocolError("kv_batch_limit_exceeded".into()));
+            }
+            let expected_args = 9 + group_count * 4;
+            if args.len() != expected_args {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVCOMMIT".into(),
+                });
+            }
+            let mut groups = Vec::with_capacity(group_count);
+            for i in 0..group_count {
+                let base = 9 + i * 4;
+                groups.push(KvCommitGroupArg {
+                    write_lease_id: parse_kv_u64(args[base])?,
+                    layer_group_id: parse_kv_u16(args[base + 1])?,
+                    payload_bytes: parse_kv_u32(args[base + 2])?,
+                    crc32: parse_kv_u32(args[base + 3])?,
+                });
+            }
+            Ok(Command::KvCommit {
+                session_id: args[1],
+                client_op_id,
+                namespace: args[3],
+                key_version,
+                logical_key_digest,
+                expected_groups,
+                manifest_meta_bytes,
+                groups,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVABORT") {
+        return Some((|| {
+            if args.len() < 5 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVABORT".into(),
+                });
+            }
+            let quiesced = parse_kv_flag(args[3])?;
+            let count = args.len() - 4;
+            if count > MAX_KV_BATCH_ITEMS {
+                return Err(RespError::KvProtocolError("kv_batch_limit_exceeded".into()));
+            }
+            let mut write_lease_ids = Vec::with_capacity(count);
+            for &raw in &args[4..] {
+                write_lease_ids.push(parse_kv_u64(raw)?);
+            }
+            Ok(Command::KvAbort {
+                session_id: args[1],
+                namespace: args[2],
+                quiesced,
+                write_lease_ids,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVLEASE") {
+        return Some((|| {
+            if args.len() < 8 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVLEASE".into(),
+                });
+            }
+            let client_op_id = parse_kv_u64(args[2])?;
+            let key_version = parse_kv_u8(args[4])?;
+            let expected_prev_digest = parse_kv_digest32(args[5])?;
+            let expected_start_pos = parse_kv_u64(args[6])?;
+            let count = args.len() - 7;
+            if count > MAX_KV_BATCH_ITEMS {
+                return Err(RespError::KvProtocolError("kv_batch_limit_exceeded".into()));
+            }
+            let mut logical_key_digests = Vec::with_capacity(count);
+            for &raw in &args[7..] {
+                logical_key_digests.push(parse_kv_digest32(raw)?);
+            }
+            Ok(Command::KvLease {
+                session_id: args[1],
+                client_op_id,
+                namespace: args[3],
+                key_version,
+                expected_prev_digest,
+                expected_start_pos,
+                logical_key_digests,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVHANDOFF") {
+        return Some((|| {
+            if args.len() < 6 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVHANDOFF".into(),
+                });
+            }
+            let client_op_id = parse_kv_u64(args[2])?;
+            let count = args.len() - 5;
+            if count > MAX_KV_BATCH_ITEMS {
+                return Err(RespError::KvProtocolError("kv_batch_limit_exceeded".into()));
+            }
+            let mut read_lease_ids = Vec::with_capacity(count);
+            for &raw in &args[5..] {
+                read_lease_ids.push(parse_kv_u64(raw)?);
+            }
+            Ok(Command::KvHandoff {
+                to_worker_session_id: args[1],
+                client_op_id,
+                namespace: args[3],
+                from_session_id: args[4],
+                read_lease_ids,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVRELEASE") {
+        return Some((|| {
+            if args.len() < 4 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVRELEASE".into(),
+                });
+            }
+            let count = args.len() - 3;
+            if count > MAX_KV_BATCH_ITEMS {
+                return Err(RespError::KvProtocolError("kv_batch_limit_exceeded".into()));
+            }
+            let mut read_lease_ids = Vec::with_capacity(count);
+            for &raw in &args[3..] {
+                read_lease_ids.push(parse_kv_u64(raw)?);
+            }
+            Ok(Command::KvRelease {
+                session_id: args[1],
+                namespace: args[2],
+                read_lease_ids,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVRECOVER") {
+        return Some((|| {
+            if args.len() != 3 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVRECOVER".into(),
+                });
+            }
+            let client_op_id = parse_kv_u64(args[2])?;
+            Ok(Command::KvRecover {
+                session_id: args[1],
+                client_op_id,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVRELEASE_OP") {
+        return Some((|| {
+            if args.len() != 4 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVRELEASE_OP".into(),
+                });
+            }
+            let client_op_id = parse_kv_u64(args[2])?;
+            let quiesced = parse_kv_flag(args[3])?;
+            Ok(Command::KvReleaseOp {
+                session_id: args[1],
+                client_op_id,
+                quiesced,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVGOODBYE") {
+        return Some(if args.len() == 2 {
+            Ok(Command::KvGoodbye {
+                session_id: args[1],
+            })
+        } else {
+            Err(RespError::WrongArgumentCount {
+                command: "KVGOODBYE".into(),
+            })
+        });
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVPREFETCH")
+        || cmd_name.eq_ignore_ascii_case(b"KVSTATUS")
+        || cmd_name.eq_ignore_ascii_case(b"KVADMIN")
+    {
+        return Some(Ok(Command::KvReservedVerb { verb: cmd_name }));
+    }
+    None
 }
 
 fn decode_bgrewriteaof<'a>(has_arguments: bool) -> Result<Command<'a>, RespError> {
@@ -993,9 +1419,30 @@ impl<'a> Command<'a> {
             Ok(Command::CommandDoc)
         } else if cmd_name.eq_ignore_ascii_case(b"QUIT") {
             Ok(Command::Quit)
+        } else if let Some(kv_res) = parse_kv_command_raw(&args) {
+            kv_res
         } else {
             Ok(Command::Unknown { name: cmd_name })
         }
+    }
+
+    /// Returns `true` if this command is a shared-memory KV control verb forbidden on TCP (`BR1.3`).
+    #[inline]
+    pub const fn is_kv_unix_only(&self) -> bool {
+        matches!(
+            self,
+            Command::KvHello { .. }
+                | Command::KvAlloc { .. }
+                | Command::KvCommit { .. }
+                | Command::KvAbort { .. }
+                | Command::KvLease { .. }
+                | Command::KvHandoff { .. }
+                | Command::KvRelease { .. }
+                | Command::KvRecover { .. }
+                | Command::KvReleaseOp { .. }
+                | Command::KvGoodbye { .. }
+                | Command::KvReservedVerb { .. }
+        )
     }
 
     /// Decodes a parsed [`Frame`] into a structured [`Command`].
@@ -1826,7 +2273,23 @@ impl<'a> Command<'a> {
                 } else if cmd_name.eq_ignore_ascii_case(b"QUIT") {
                     Ok(Command::Quit)
                 } else {
-                    Ok(Command::Unknown { name: cmd_name })
+                    let mut raw_args: SmallVec<[&'a [u8]; 16]> =
+                        SmallVec::with_capacity(args.len());
+                    let mut all_bytes = true;
+                    for elem in &args {
+                        match elem.as_ref() {
+                            Frame::BulkString(b) | Frame::SimpleString(b) => raw_args.push(*b),
+                            _ => {
+                                all_bytes = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_bytes && let Some(kv_res) = parse_kv_command_raw(&raw_args) {
+                        kv_res
+                    } else {
+                        Ok(Command::Unknown { name: cmd_name })
+                    }
                 }
             }
             // Inline commands (e.g. raw PING\r\n)

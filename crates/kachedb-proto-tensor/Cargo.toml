@@ -7,5 +7,7 @@ license     = "Apache-2.0 OR MIT"
 
 [dependencies]
 kachedb-core = { path = "../kachedb-core" }
+blake3       = { workspace = true }
+crc32fast    = { workspace = true }
 log          = { workspace = true }
 thiserror    = { workspace = true }

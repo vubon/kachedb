@@ -8,6 +8,8 @@ license     = "Apache-2.0 OR MIT"
 [dependencies]
 kachedb-core       = { path = "../kachedb-core" }
 kachedb-hash       = { path = "../kachedb-hash" }
+kachedb-kv         = { path = "../kachedb-kv" }
+kachedb-shm        = { path = "../kachedb-shm" }
 kachedb-proto-resp = { path = "../kachedb-proto-resp" }
 kachedb-vector     = { path = "../kachedb-vector" }
 mio                = { workspace = true }

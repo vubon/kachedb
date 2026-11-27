@@ -44,6 +44,10 @@ pub enum RespError {
     /// Glob pattern exceeds the 256-byte limit.
     #[error("ERR pattern exceeds maximum length of 256 bytes")]
     PatternTooLong,
+
+    /// Canonical KV-cache control-plane protocol error (`C-03`).
+    #[error("ERR {0}")]
+    KvProtocolError(String),
 }
 
 impl RespError {

@@ -14,7 +14,8 @@ pub mod error;
 pub mod frame;
 
 pub use command::{
-    ClientSubcommand, Command, ParsedCommandFrame, parse_command, parse_command_frame,
+    ClientSubcommand, Command, KvCommitGroupArg, MAX_KV_BATCH_ITEMS, ParsedCommandFrame,
+    is_kv_unix_only_verb, parse_command, parse_command_frame, raw_frame_is_kv_unix_only,
 };
 pub use command_frame::{
     CommandFrameDecoder, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_COMMAND_BYTES,

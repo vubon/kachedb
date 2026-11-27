@@ -20,6 +20,7 @@ use kachedb_core::{HashedTimingWheel, SlabPool};
 use kachedb_hash::{MAX_KEY_LEN, ShardedSwissTable};
 use kachedb_proto_resp::{
     Command, CommandFrameDecoder, MAX_COMMAND_BYTES, RespError, encode_error, encode_simple_string,
+    raw_frame_is_kv_unix_only,
 };
 use kachedb_vector::VectorIndexRegistry;
 
@@ -32,6 +33,18 @@ const READ_BUF_SIZE: usize = 64 * 1024;
 /// Initial write buffer capacity.
 const WRITE_BUF_SIZE: usize = 64 * 1024;
 
+/// Transport boundary tag distinguishing TCP/TLS connections from kernel-authenticated `AF_UNIX` sockets (`BR1.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportKind {
+    #[default]
+    Tcp,
+    Unix {
+        peer_uid: u32,
+        peer_gid: u32,
+        peer_pid: u32,
+    },
+}
+
 /// Client-specific connection metadata (e.g. protocol version, connection name, auth status).
 #[derive(Debug, Clone)]
 pub struct ClientState {
@@ -40,6 +53,7 @@ pub struct ClientState {
     pub proto_version: u8,
     pub authenticated: bool,
     pub requirepass: Option<Arc<Vec<u8>>>,
+    pub transport_kind: TransportKind,
 }
 
 impl Default for ClientState {
@@ -50,6 +64,7 @@ impl Default for ClientState {
             proto_version: 2,
             authenticated: true,
             requirepass: None,
+            transport_kind: TransportKind::Tcp,
         }
     }
 }
@@ -63,6 +78,7 @@ impl ClientState {
             proto_version: 2,
             authenticated,
             requirepass: password,
+            transport_kind: TransportKind::Tcp,
         }
     }
 }
@@ -215,9 +231,16 @@ impl Connection {
                     }
                 }
                 Some((Err(cmd_err), consumed)) => {
+                    let raw_frame = &slice[..consumed];
                     self.read_pos += consumed;
-                    let msg = cmd_err.to_resp_error_msg();
-                    encode_error(&mut self.write_buf, &msg);
+                    if self.client_state.transport_kind == TransportKind::Tcp
+                        && raw_frame_is_kv_unix_only(raw_frame)
+                    {
+                        encode_error(&mut self.write_buf, "ERR kv_tcp_forbidden");
+                    } else {
+                        let msg = cmd_err.to_resp_error_msg();
+                        encode_error(&mut self.write_buf, &msg);
+                    }
                 }
                 None => break, // incomplete frame, wait for more data
             }
@@ -332,6 +355,19 @@ impl Connection {
             }
         }
 
+        // Reject all shared-memory KV control verbs over TCP immediately (`BR1.3`, `NFR3.1.3`).
+        if cmd.is_kv_unix_only() {
+            let is_unix = client_state
+                .as_ref()
+                .is_some_and(|cs| matches!(cs.transport_kind, TransportKind::Unix { .. }));
+            if !is_unix {
+                encode_error(write_buf, "ERR kv_tcp_forbidden");
+                return Ok(true);
+            }
+            encode_error(write_buf, "ERR kv_disabled");
+            return Ok(true);
+        }
+
         if Self::has_oversized_write_key(&cmd) {
             encode_error(
                 write_buf,
@@ -425,6 +461,22 @@ impl Connection {
                 } else {
                     encode_error(write_buf, "ERR Client sent AUTH, but no password is set");
                 }
+                Ok(true)
+            }
+
+            // KV control verbs are handled above before reaching transport-agnostic dispatch.
+            Command::KvHello { .. }
+            | Command::KvAlloc { .. }
+            | Command::KvCommit { .. }
+            | Command::KvAbort { .. }
+            | Command::KvLease { .. }
+            | Command::KvHandoff { .. }
+            | Command::KvRelease { .. }
+            | Command::KvRecover { .. }
+            | Command::KvReleaseOp { .. }
+            | Command::KvGoodbye { .. }
+            | Command::KvReservedVerb { .. } => {
+                encode_error(write_buf, "ERR kv_tcp_forbidden");
                 Ok(true)
             }
         }

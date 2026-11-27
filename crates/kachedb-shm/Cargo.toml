@@ -11,6 +11,7 @@ kachedb-proto-tensor = { path = "../kachedb-proto-tensor" }
 libc                 = { workspace = true }
 cfg-if               = { workspace = true }
 log                  = { workspace = true }
+parking_lot          = { workspace = true }
 thiserror            = { workspace = true }
 
 [[bench]]

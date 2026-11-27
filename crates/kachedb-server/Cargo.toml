@@ -14,6 +14,7 @@ kachedb-core         = { path = "../kachedb-core" }
 kachedb-hash         = { path = "../kachedb-hash" }
 kachedb-radix        = { path = "../kachedb-radix" }
 kachedb-shm          = { path = "../kachedb-shm" }
+kachedb-kv           = { path = "../kachedb-kv" }
 kachedb-net          = { path = "../kachedb-net" }
 kachedb-proto-resp   = { path = "../kachedb-proto-resp" }
 kachedb-proto-tensor = { path = "../kachedb-proto-tensor" }

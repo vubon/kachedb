@@ -5,6 +5,210 @@ use std::path::PathBuf;
 
 use crate::aof::AppendFsync;
 
+/// Per-size-class RAM budget weights for Tier-2 shared-memory KV arenas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvRamClassWeights {
+    /// Weight for `Kv64KB` (68 KiB stride) arena. `0` disables this class.
+    pub kv_64kb: u32,
+    /// Weight for `Kv256KB` (260 KiB stride) arena. `0` disables this class.
+    pub kv_256kb: u32,
+    /// Weight for `Kv2MB` (2,052 KiB stride) arena. `0` disables this class.
+    pub kv_2mb: u32,
+}
+
+impl Default for KvRamClassWeights {
+    fn default() -> Self {
+        Self {
+            kv_64kb: 15,
+            kv_256kb: 35,
+            kv_2mb: 50,
+        }
+    }
+}
+
+impl KvRamClassWeights {
+    /// Parses a comma-separated class-weight specification such as
+    /// `"64KB:15,256KB:35,2MB:50"` (or `"2MB:100"`). Unmentioned classes default to `0`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err("kv-ram-class-weights must not be empty".to_string());
+        }
+        let mut weights = Self {
+            kv_64kb: 0,
+            kv_256kb: 0,
+            kv_2mb: 0,
+        };
+        let mut seen_any = false;
+        for part in trimmed.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let Some((raw_class, raw_weight)) = item.split_once(':') else {
+                return Err(format!(
+                    "invalid kv-ram-class-weights entry '{item}': expected CLASS:WEIGHT"
+                ));
+            };
+            let weight: u32 = raw_weight.trim().parse().map_err(|_| {
+                format!(
+                    "invalid weight '{}' for class '{}' in kv-ram-class-weights",
+                    raw_weight.trim(),
+                    raw_class.trim()
+                )
+            })?;
+            match raw_class.trim().to_ascii_uppercase().as_str() {
+                "64KB" | "KV64KB" | "0" => weights.kv_64kb = weight,
+                "256KB" | "KV256KB" | "1" => weights.kv_256kb = weight,
+                "2MB" | "KV2MB" | "2" => weights.kv_2mb = weight,
+                other => {
+                    return Err(format!(
+                        "unknown KV slab class '{other}' in kv-ram-class-weights (expected 64KB, 256KB, or 2MB)"
+                    ));
+                }
+            }
+            seen_any = true;
+        }
+        if !seen_any {
+            return Err("kv-ram-class-weights must specify at least one class".to_string());
+        }
+        if weights.sum() == 0 {
+            return Err("kv-ram-class-weights sum must be greater than 0".to_string());
+        }
+        Ok(weights)
+    }
+
+    /// Returns the total weight sum across all three slab classes.
+    #[inline]
+    pub const fn sum(self) -> u64 {
+        (self.kv_64kb as u64) + (self.kv_256kb as u64) + (self.kv_2mb as u64)
+    }
+
+    /// Returns weights ordered by class id `[Kv64KB, Kv256KB, Kv2MB]`.
+    #[inline]
+    pub const fn as_array(self) -> [u32; 3] {
+        [self.kv_64kb, self.kv_256kb, self.kv_2mb]
+    }
+}
+
+/// Boot-time configuration governing opt-in KV shared-memory arenas, Unix-socket
+/// control plane, and capacity ceilings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvControlConfig {
+    /// Path-safe alphanumeric instance identifier (`[A-Za-z0-9_.-]{1,128}`).
+    pub instance_id: String,
+    /// Opt-in KV-cache offload activation (default: `false`).
+    pub kv_cache_enabled: bool,
+    /// Local `AF_UNIX` control socket path (default: `/var/run/kachedb/kachedb-kv.sock`).
+    pub kv_unix_socket_path: PathBuf,
+    /// Backing POSIX shared-memory root directory (default: `/dev/shm`).
+    pub kv_shm_dir: PathBuf,
+    /// Superblock-inclusive Tier-2 RAM arena budget in MiB (default: `4096`).
+    pub kv_ram_max_mb: usize,
+    /// Per-class RAM budget weights (default: `64KB:15,256KB:35,2MB:50`).
+    pub kv_ram_class_weights: KvRamClassWeights,
+    /// High watermark percentage (default: `80`).
+    pub kv_ram_high_watermark: u8,
+    /// Low watermark percentage (default: `65`).
+    pub kv_ram_low_watermark: u8,
+    /// Promotion reserve slot percentage when NVMe is active (default: `10`, range `0..=50`).
+    pub kv_ram_promotion_reserve_pct: u8,
+    /// Maximum in-memory manifest/index metadata budget in MiB (default: `256`).
+    pub kv_metadata_max_mb: usize,
+    /// Maximum concurrent authenticated worker sessions (default: `256`).
+    pub kv_max_sessions: usize,
+    /// Maximum concurrent active/quarantined slot leases (default: `65536`).
+    pub kv_max_active_leases: usize,
+    /// Default slot lease TTL in milliseconds (default: `30000`, min `100`).
+    pub kv_lease_ttl_ms: u64,
+}
+
+impl Default for KvControlConfig {
+    fn default() -> Self {
+        Self {
+            instance_id: "0".to_string(),
+            kv_cache_enabled: false,
+            kv_unix_socket_path: PathBuf::from("/var/run/kachedb/kachedb-kv.sock"),
+            kv_shm_dir: PathBuf::from("/dev/shm"),
+            kv_ram_max_mb: 4096,
+            kv_ram_class_weights: KvRamClassWeights::default(),
+            kv_ram_high_watermark: 80,
+            kv_ram_low_watermark: 65,
+            kv_ram_promotion_reserve_pct: 10,
+            kv_metadata_max_mb: 256,
+            kv_max_sessions: 256,
+            kv_max_active_leases: 65_536,
+            kv_lease_ttl_ms: 30_000,
+        }
+    }
+}
+
+impl KvControlConfig {
+    /// Validates all `KvControlConfig` invariants (`BR1.1`).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.instance_id.is_empty()
+            || self.instance_id.len() > 128
+            || self.instance_id == "."
+            || self.instance_id == ".."
+            || !self
+                .instance_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(format!(
+                "invalid instance-id '{}': must match [A-Za-z0-9_.-]{{1,128}} and not be '.' or '..'",
+                self.instance_id
+            ));
+        }
+
+        if self.kv_ram_max_mb == 0 {
+            return Err("kv-ram-max-mb must be >= 1".to_string());
+        }
+
+        if self.kv_ram_class_weights.sum() == 0 {
+            return Err("kv-ram-class-weights sum must be > 0".to_string());
+        }
+
+        if self.kv_ram_low_watermark == 0
+            || self.kv_ram_high_watermark > 100
+            || self.kv_ram_low_watermark >= self.kv_ram_high_watermark
+        {
+            return Err(format!(
+                "invalid KV RAM watermarks: low={} high={} (require 0 < low < high <= 100)",
+                self.kv_ram_low_watermark, self.kv_ram_high_watermark
+            ));
+        }
+
+        if self.kv_ram_promotion_reserve_pct > 50 {
+            return Err(format!(
+                "invalid kv-ram-promotion-reserve-pct {}: must be in 0..=50",
+                self.kv_ram_promotion_reserve_pct
+            ));
+        }
+
+        if self.kv_metadata_max_mb == 0 {
+            return Err("kv-metadata-max-mb must be >= 1".to_string());
+        }
+
+        if self.kv_max_sessions == 0 {
+            return Err("kv-max-sessions must be >= 1".to_string());
+        }
+
+        if self.kv_max_active_leases == 0 {
+            return Err("kv-max-active-leases must be >= 1".to_string());
+        }
+
+        if self.kv_lease_ttl_ms < 100 {
+            return Err(format!(
+                "invalid kv-lease-ttl-ms {}: must be >= 100",
+                self.kv_lease_ttl_ms
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 /// Server configuration options.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -18,8 +222,10 @@ pub struct ServerConfig {
     pub pool_mb_per_core: usize,
     /// Maximum simultaneous client connections (default: 10,000).
     pub maxclients: usize,
-    /// Enable POSIX shared memory (`/dev/shm`) IPC channels for LLM tensor streaming.
+    /// Legacy POSIX shared memory flag preserved for config/CLI backward compatibility.
     pub shm_enabled: bool,
+    /// Opt-in KV-cache shared-memory offload and Unix control plane configuration.
+    pub kv: KvControlConfig,
     /// Enable Append-Only File (AOF) persistence.
     pub aof_enabled: bool,
     pub aof_repair: bool,
@@ -59,11 +265,12 @@ impl Default for ServerConfig {
 
         Self {
             config_path: None,
-            bind_addr: "127.0.0.1:6379".parse().unwrap(),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 6379)),
             num_workers: default_cores,
             pool_mb_per_core: 64,
             maxclients: 10_000,
             shm_enabled: true,
+            kv: KvControlConfig::default(),
             aof_enabled: false,
             aof_repair: false,
             aof_path: PathBuf::from("kachedb.aof"),
@@ -273,6 +480,73 @@ impl ServerConfig {
                         self.snapshot_encryption_key_path = Some(PathBuf::from(&value));
                     }
                 }
+                "instance-id" | "instance_id" => {
+                    self.kv.instance_id = value;
+                }
+                "kv-cache-enabled" | "kv_cache_enabled" => {
+                    self.kv.kv_cache_enabled = parse_bool_directive(&value, &key, line_num + 1)?;
+                }
+                "kv-unix-socket"
+                | "kv_unix_socket"
+                | "kv-unix-socket-path"
+                | "kv_unix_socket_path" => {
+                    if value.is_empty() {
+                        return Err(format!("Invalid {key} '' on line {}", line_num + 1));
+                    }
+                    self.kv.kv_unix_socket_path = PathBuf::from(&value);
+                }
+                "kv-shm-dir" | "kv_shm_dir" => {
+                    if value.is_empty() {
+                        return Err(format!("Invalid {key} '' on line {}", line_num + 1));
+                    }
+                    self.kv.kv_shm_dir = PathBuf::from(&value);
+                }
+                "kv-ram-max-mb" | "kv_ram_max_mb" => {
+                    self.kv.kv_ram_max_mb = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-ram-class-weights" | "kv_ram_class_weights" => {
+                    self.kv.kv_ram_class_weights =
+                        KvRamClassWeights::parse(&value).map_err(|e| {
+                            format!("Invalid {key} '{value}' on line {}: {e}", line_num + 1)
+                        })?;
+                }
+                "kv-ram-high-watermark" | "kv_ram_high_watermark" => {
+                    self.kv.kv_ram_high_watermark = value
+                        .parse::<u8>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-ram-low-watermark" | "kv_ram_low_watermark" => {
+                    self.kv.kv_ram_low_watermark = value
+                        .parse::<u8>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-ram-promotion-reserve-pct" | "kv_ram_promotion_reserve_pct" => {
+                    self.kv.kv_ram_promotion_reserve_pct = value
+                        .parse::<u8>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-metadata-max-mb" | "kv_metadata_max_mb" => {
+                    self.kv.kv_metadata_max_mb = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-max-sessions" | "kv_max_sessions" => {
+                    self.kv.kv_max_sessions = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-max-active-leases" | "kv_max_active_leases" => {
+                    self.kv.kv_max_active_leases = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-lease-ttl-ms" | "kv_lease_ttl_ms" => {
+                    self.kv.kv_lease_ttl_ms = value
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
                 other => {
                     log::warn!(
                         "Unknown config directive '{other}' on line {}",
@@ -282,12 +556,29 @@ impl ServerConfig {
             }
         }
 
+        self.kv.validate()?;
         Ok(())
     }
 
     /// Parses configuration from command line arguments, loading any specified config file first.
     pub fn parse_args() -> Self {
         let args: Vec<String> = std::env::args().collect();
+        match Self::parse_args_from(&args) {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                print_help();
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("⚠️ Configuration error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// Parses configuration from an explicit argument slice.
+    /// Returns `Ok(None)` when `--help` / `-h` is requested.
+    pub fn parse_args_from(args: &[String]) -> Result<Option<Self>, String> {
         let mut config = Self::default();
 
         // Pass 1: check for config file flag (-c / --config)
@@ -295,10 +586,7 @@ impl ServerConfig {
         while i < args.len() {
             if (args[i] == "--config" || args[i] == "-c") && i + 1 < args.len() {
                 let path = PathBuf::from(&args[i + 1]);
-                if let Err(e) = config.load_file(&path) {
-                    eprintln!("⚠️ Configuration file error: {e}");
-                    std::process::exit(1);
-                }
+                config.load_file(&path)?;
                 break;
             }
             i += 1;
@@ -350,6 +638,84 @@ impl ServerConfig {
                 "--no-shm" => {
                     config.shm_enabled = false;
                     i += 1;
+                }
+                "--instance-id" if i + 1 < args.len() => {
+                    config.kv.instance_id = args[i + 1].clone();
+                    i += 2;
+                }
+                "--kv-cache-enabled" => {
+                    if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                        config.kv.kv_cache_enabled =
+                            parse_bool_cli(&args[i + 1], "--kv-cache-enabled")?;
+                        i += 2;
+                    } else {
+                        config.kv.kv_cache_enabled = true;
+                        i += 1;
+                    }
+                }
+                "--no-kv-cache" => {
+                    config.kv.kv_cache_enabled = false;
+                    i += 1;
+                }
+                "--kv-unix-socket" if i + 1 < args.len() => {
+                    config.kv.kv_unix_socket_path = PathBuf::from(&args[i + 1]);
+                    i += 2;
+                }
+                "--kv-shm-dir" if i + 1 < args.len() => {
+                    config.kv.kv_shm_dir = PathBuf::from(&args[i + 1]);
+                    i += 2;
+                }
+                "--kv-ram-max-mb" if i + 1 < args.len() => {
+                    config.kv.kv_ram_max_mb = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-ram-max-mb '{}'", args[i + 1]))?;
+                    i += 2;
+                }
+                "--kv-ram-class-weights" if i + 1 < args.len() => {
+                    config.kv.kv_ram_class_weights = KvRamClassWeights::parse(&args[i + 1])?;
+                    i += 2;
+                }
+                "--kv-ram-high-watermark" if i + 1 < args.len() => {
+                    config.kv.kv_ram_high_watermark = args[i + 1].parse().map_err(|_| {
+                        format!("invalid --kv-ram-high-watermark '{}'", args[i + 1])
+                    })?;
+                    i += 2;
+                }
+                "--kv-ram-low-watermark" if i + 1 < args.len() => {
+                    config.kv.kv_ram_low_watermark = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-ram-low-watermark '{}'", args[i + 1]))?;
+                    i += 2;
+                }
+                "--kv-ram-promotion-reserve-pct" if i + 1 < args.len() => {
+                    config.kv.kv_ram_promotion_reserve_pct = args[i + 1].parse().map_err(|_| {
+                        format!("invalid --kv-ram-promotion-reserve-pct '{}'", args[i + 1])
+                    })?;
+                    i += 2;
+                }
+                "--kv-metadata-max-mb" if i + 1 < args.len() => {
+                    config.kv.kv_metadata_max_mb = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-metadata-max-mb '{}'", args[i + 1]))?;
+                    i += 2;
+                }
+                "--kv-max-sessions" if i + 1 < args.len() => {
+                    config.kv.kv_max_sessions = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-max-sessions '{}'", args[i + 1]))?;
+                    i += 2;
+                }
+                "--kv-max-active-leases" if i + 1 < args.len() => {
+                    config.kv.kv_max_active_leases = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-max-active-leases '{}'", args[i + 1]))?;
+                    i += 2;
+                }
+                "--kv-lease-ttl-ms" if i + 1 < args.len() => {
+                    config.kv.kv_lease_ttl_ms = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-lease-ttl-ms '{}'", args[i + 1]))?;
+                    i += 2;
                 }
                 "--aof-repair" => {
                     config.aof_repair = true;
@@ -426,8 +792,7 @@ impl ServerConfig {
                     i += 2;
                 }
                 "--help" | "-h" => {
-                    print_help();
-                    std::process::exit(0);
+                    return Ok(None);
                 }
                 _ => {
                     i += 1;
@@ -435,7 +800,26 @@ impl ServerConfig {
             }
         }
 
-        config
+        config.kv.validate()?;
+        Ok(Some(config))
+    }
+}
+
+fn parse_bool_directive(value: &str, key: &str, line: usize) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Ok(true),
+        "no" | "false" | "0" => Ok(false),
+        _ => Err(format!(
+            "Invalid boolean for {key} '{value}' on line {line}"
+        )),
+    }
+}
+
+fn parse_bool_cli(value: &str, flag: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Ok(true),
+        "no" | "false" | "0" => Ok(false),
+        _ => Err(format!("Invalid boolean for {flag} '{value}'")),
     }
 }
 
@@ -475,6 +859,20 @@ fn print_help() {
          --tls-key <PATH>          Path to TLS private key PEM file
          --tls-ca <PATH>           Path to TLS CA PEM file (enables mTLS)
          --requirepass <PASS>      Require authentication password via AUTH
+         --instance-id <ID>        Unique instance ID for KV SHM arena naming
+         --kv-cache-enabled        Enable hierarchical KV-cache offloader (Tier 2 SHM)
+         --no-kv-cache             Disable hierarchical KV-cache offloader
+         --kv-unix-socket <PATH>   AF_UNIX control socket path for KV-cache commands
+         --kv-shm-dir <DIR>        Directory for KV-cache POSIX shared-memory arenas
+         --kv-ram-max-mb <MB>      Total Tier-2 RAM arena budget in MB (default: 4096)
+         --kv-ram-class-weights <W>  Class weights "64k,256k,2m" (default: 10,30,60)
+         --kv-ram-high-watermark <P> RAM high watermark percentage (default: 80)
+         --kv-ram-low-watermark <P>  RAM low watermark percentage (default: 65)
+         --kv-ram-promotion-reserve-pct <P> Promotion reserve percentage (default: 10)
+         --kv-metadata-max-mb <MB> Maximum KV manifest metadata budget in MB (default: 512)
+         --kv-max-sessions <N>     Maximum concurrent KV worker sessions (default: 256)
+         --kv-max-active-leases <N> Maximum concurrent KV read/write leases (default: 65536)
+         --kv-lease-ttl-ms <MS>    KV lease TTL in milliseconds (default: 30000)
      -h, --help                    Print this help information
 "#
     );
@@ -575,5 +973,105 @@ snapshot-encryption-key-file /tmp/kachedb.key
         let enc_cfg = cfg.snapshot_encryption_config();
         assert!(enc_cfg.enabled);
         assert_eq!(enc_cfg.cipher, crate::crypto::CipherSuite::ChaCha20Poly1305);
+    }
+
+    #[test]
+    fn test_kv_control_config_defaults_and_directives() {
+        let cfg = ServerConfig::default();
+        assert_eq!(cfg.kv.instance_id, "0");
+        assert!(!cfg.kv.kv_cache_enabled);
+        assert_eq!(
+            cfg.kv.kv_unix_socket_path,
+            PathBuf::from("/var/run/kachedb/kachedb-kv.sock")
+        );
+        assert_eq!(cfg.kv.kv_shm_dir, PathBuf::from("/dev/shm"));
+        assert_eq!(cfg.kv.kv_ram_max_mb, 4096);
+        assert_eq!(cfg.kv.kv_ram_class_weights.as_array(), [15, 35, 50]);
+        assert_eq!(cfg.kv.kv_ram_high_watermark, 80);
+        assert_eq!(cfg.kv.kv_ram_low_watermark, 65);
+        assert_eq!(cfg.kv.kv_ram_promotion_reserve_pct, 10);
+        assert_eq!(cfg.kv.kv_metadata_max_mb, 256);
+        assert_eq!(cfg.kv.kv_max_sessions, 256);
+        assert_eq!(cfg.kv.kv_max_active_leases, 65_536);
+        assert_eq!(cfg.kv.kv_lease_ttl_ms, 30_000);
+        assert!(cfg.kv.validate().is_ok());
+
+        let conf = r#"
+instance-id prod_node-1.a
+kv-cache-enabled yes
+kv-unix-socket /tmp/kdb_test/kv.sock
+kv-shm-dir /tmp/kdb_shm
+kv-ram-max-mb 1024
+kv-ram-class-weights 64KB:10,256KB:20,2MB:70
+kv-ram-high-watermark 90
+kv-ram-low-watermark 70
+kv-ram-promotion-reserve-pct 15
+kv-metadata-max-mb 128
+kv-max-sessions 64
+kv-max-active-leases 4096
+kv-lease-ttl-ms 15000
+"#;
+        let mut parsed = ServerConfig::default();
+        parsed.load_str(conf).unwrap();
+        assert_eq!(parsed.kv.instance_id, "prod_node-1.a");
+        assert!(parsed.kv.kv_cache_enabled);
+        assert_eq!(
+            parsed.kv.kv_unix_socket_path,
+            PathBuf::from("/tmp/kdb_test/kv.sock")
+        );
+        assert_eq!(parsed.kv.kv_shm_dir, PathBuf::from("/tmp/kdb_shm"));
+        assert_eq!(parsed.kv.kv_ram_max_mb, 1024);
+        assert_eq!(parsed.kv.kv_ram_class_weights.as_array(), [10, 20, 70]);
+        assert_eq!(parsed.kv.kv_ram_high_watermark, 90);
+        assert_eq!(parsed.kv.kv_ram_low_watermark, 70);
+        assert_eq!(parsed.kv.kv_ram_promotion_reserve_pct, 15);
+        assert_eq!(parsed.kv.kv_metadata_max_mb, 128);
+        assert_eq!(parsed.kv.kv_max_sessions, 64);
+        assert_eq!(parsed.kv.kv_max_active_leases, 4096);
+        assert_eq!(parsed.kv.kv_lease_ttl_ms, 15_000);
+    }
+
+    #[test]
+    fn test_kv_control_config_cli_overrides_and_validation() {
+        let args: Vec<String> = [
+            "kachedb-server",
+            "--instance-id",
+            "node-7",
+            "--kv-cache-enabled",
+            "yes",
+            "--kv-ram-max-mb",
+            "256",
+            "--kv-ram-class-weights",
+            "2MB:100",
+            "--kv-lease-ttl-ms",
+            "5000",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let cfg = ServerConfig::parse_args_from(&args).unwrap().unwrap();
+        assert_eq!(cfg.kv.instance_id, "node-7");
+        assert!(cfg.kv.kv_cache_enabled);
+        assert_eq!(cfg.kv.kv_ram_max_mb, 256);
+        assert_eq!(cfg.kv.kv_ram_class_weights.as_array(), [0, 0, 100]);
+        assert_eq!(cfg.kv.kv_lease_ttl_ms, 5000);
+
+        // Invalid instance_id (path traversal)
+        let bad = KvControlConfig {
+            instance_id: "../escape".to_string(),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+
+        // Invalid watermarks (low >= high)
+        let bad_wm = KvControlConfig {
+            kv_ram_low_watermark: 80,
+            kv_ram_high_watermark: 80,
+            ..Default::default()
+        };
+        assert!(bad_wm.validate().is_err());
+
+        // Invalid weights (zero sum)
+        assert!(KvRamClassWeights::parse("64KB:0,256KB:0,2MB:0").is_err());
     }
 }
