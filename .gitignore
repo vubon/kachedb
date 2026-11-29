@@ -39,3 +39,6 @@ docs/benchmarks/benchmark_comparison_results*.md
 # PR review reports
 reviews/
 
+# Machine-local AI-DLC runtime state
+aidlc/
+

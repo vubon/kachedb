@@ -4,6 +4,7 @@ members = [
     "crates/kachedb-hash",
     "crates/kachedb-radix",
     "crates/kachedb-shm",
+    "crates/kachedb-nvme",
     "crates/kachedb-kv",
     "crates/kachedb-net",
     "crates/kachedb-proto-resp",

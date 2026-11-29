@@ -477,6 +477,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kachedb-nvme"
+version = "0.5.0"
+dependencies = [
+ "crc32fast",
+ "crossbeam-channel",
+ "io-uring",
+ "kachedb-proto-tensor",
+ "kachedb-shm",
+ "libc",
+ "log",
+ "parking_lot",
+ "thiserror",
+]
+
+[[package]]
 name = "kachedb-proto-resp"
 version = "0.5.0"
 dependencies = [
