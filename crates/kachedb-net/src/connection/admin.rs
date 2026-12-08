@@ -106,9 +106,21 @@ pub fn handle_admin(
                 );
             }
         },
-        Command::Info { section: _ } => {
+        Command::KvStats => {
+            let kv_section = super::format_kvcache_info_section();
+            encode_bulk_string(write_buf, kv_section.as_bytes());
+        }
+        Command::Info { section } => {
+            if section.is_some_and(|s| s.eq_ignore_ascii_case(b"kvcache")) {
+                let kv_section = super::format_kvcache_info_section();
+                encode_bulk_string(write_buf, kv_section.as_bytes());
+                return Ok(true);
+            }
+            let include_kvcache = section.is_none_or(|s| {
+                s.eq_ignore_ascii_case(b"all") || s.eq_ignore_ascii_case(b"default")
+            });
             let pkg_ver = env!("CARGO_PKG_VERSION");
-            let info_text = format!(
+            let mut info_text = format!(
                 "# Server\r\n\
                  kachedb_version:{pkg_ver}\r\n\
                  os:{os}\r\n\
@@ -154,6 +166,10 @@ pub fn handle_admin(
                 vec_total = vectors.overall_stats(now_sec).1,
                 vec_mem = vectors.overall_stats(now_sec).2,
             );
+            if include_kvcache {
+                info_text.push_str("\r\n");
+                info_text.push_str(&super::format_kvcache_info_section());
+            }
             encode_bulk_string(write_buf, info_text.as_bytes());
         }
         Command::CommandDoc => {

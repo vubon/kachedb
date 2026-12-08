@@ -8,8 +8,11 @@ license     = "Apache-2.0 OR MIT"
 [dependencies]
 kachedb-proto-tensor = { path = "../kachedb-proto-tensor" }
 kachedb-shm          = { path = "../kachedb-shm" }
+kachedb-nvme         = { path = "../kachedb-nvme" }
+kachedb-radix        = { path = "../kachedb-radix" }
 blake3               = { workspace = true }
 crc32fast            = { workspace = true }
+crossbeam-channel    = { workspace = true }
 parking_lot          = { workspace = true }
 smallvec             = { workspace = true }
 ahash                = { workspace = true }

@@ -197,6 +197,7 @@ pub struct ClassSlotAllocator {
     slots: Vec<RamSlot>,
     free_list: Vec<u32>,
     reserve_slots: u32,
+    configured_reserve_slots: u32,
 }
 
 impl ClassSlotAllocator {
@@ -206,6 +207,7 @@ impl ClassSlotAllocator {
         slab_class: KvSlabClass,
         slot_count: u32,
         reserve_slots: u32,
+        configured_reserve_slots: u32,
     ) -> Self {
         let stride = slab_class.slot_stride();
         let mut slots = Vec::with_capacity(slot_count as usize);
@@ -233,6 +235,7 @@ impl ClassSlotAllocator {
             slots,
             free_list,
             reserve_slots,
+            configured_reserve_slots,
         }
     }
 
@@ -242,8 +245,34 @@ impl ClassSlotAllocator {
     }
 
     #[inline]
+    pub fn used_slots(&self) -> u32 {
+        self.slot_count().saturating_sub(self.free_slots())
+    }
+
+    #[inline]
     pub fn reserve_slots(&self) -> u32 {
         self.reserve_slots
+    }
+
+    #[inline]
+    pub fn configured_reserve_slots(&self) -> u32 {
+        self.configured_reserve_slots
+    }
+
+    /// Updates effective `reserve_slots` (`configured_reserve_slots` when NVMe is active, `0` when degraded/disabled).
+    #[inline]
+    pub fn set_nvme_active(&mut self, active: bool) {
+        self.reserve_slots = if active {
+            self.configured_reserve_slots
+        } else {
+            0
+        };
+    }
+
+    /// Returns currently free slots inside this class's promotion reserve (`min(free_slots, reserve_slots)`, §3.8).
+    #[inline]
+    pub fn promotion_reserve_free_slots(&self) -> u32 {
+        self.free_slots().min(self.reserve_slots)
     }
 
     #[inline]
@@ -423,7 +452,6 @@ pub struct ShmArena {
     pub slot_stride: u64,
     pub slot_count: u32,
     pub total_arena_bytes: u64,
-    pub reserve_slots: u32,
     pub allocator: Mutex<ClassSlotAllocator>,
     base_ptr: *mut u8,
     mapped_len: usize,
@@ -437,8 +465,15 @@ unsafe impl Send for ShmArena {}
 unsafe impl Sync for ShmArena {}
 
 impl ShmArena {
+    /// Returns the live effective `reserve_slots` (`0` when NVMe is inactive/degraded).
+    #[inline]
+    pub fn reserve_slots(&self) -> u32 {
+        self.allocator.lock().reserve_slots()
+    }
+
     /// Returns the wire descriptor advertised in `KVHELLO`.
     pub fn descriptor(&self) -> ArenaDescriptor {
+        let reserve_slots = self.reserve_slots();
         ArenaDescriptor {
             arena_id: self.arena_id,
             size_class: self.slab_class,
@@ -450,7 +485,7 @@ impl ShmArena {
             slot_count: self.slot_count,
             header_bytes: KVB1_HEADER_BYTES as u16,
             payload_offset: SLOT_PAYLOAD_OFFSET as u64,
-            reserve_slots: self.reserve_slots,
+            reserve_slots,
         }
     }
 
@@ -623,6 +658,7 @@ impl KvShmArenaManager {
             class: KvSlabClass,
             slot_count: u32,
             reserve_slots: u32,
+            configured_reserve_slots: u32,
             total_arena_bytes: u64,
         }
 
@@ -639,12 +675,13 @@ impl KvShmArenaManager {
             let stride = class.slot_stride();
             let slot_count = (class_budget_bytes.saturating_sub(ARENA_SUPERBLOCK_BYTES) / stride)
                 .min(u64::from(u32::MAX)) as u32;
-            let reserve_slots = if cfg.nvme_active {
+            let raw_reserve = if cfg.promotion_reserve_pct == 0 {
+                0
+            } else {
                 let raw = (u64::from(slot_count) * u64::from(cfg.promotion_reserve_pct)) / 100;
                 raw.max(2) as u32
-            } else {
-                0
             };
+            let reserve_slots = if cfg.nvme_active { raw_reserve } else { 0 };
 
             let min_slots = 4u32.saturating_add(reserve_slots);
             if slot_count < min_slots {
@@ -653,6 +690,7 @@ impl KvShmArenaManager {
                     class, slot_count, reserve_slots, class_budget_bytes
                 )));
             }
+            let configured_reserve_slots = raw_reserve;
 
             let total_arena_bytes = ARENA_SUPERBLOCK_BYTES
                 .checked_add(u64::from(slot_count) * stride)
@@ -664,6 +702,7 @@ impl KvShmArenaManager {
                 class,
                 slot_count,
                 reserve_slots,
+                configured_reserve_slots,
                 total_arena_bytes,
             });
         }
@@ -725,6 +764,7 @@ impl KvShmArenaManager {
                 &file_path,
                 plan.slot_count,
                 plan.reserve_slots,
+                plan.configured_reserve_slots,
                 plan.total_arena_bytes,
                 euid,
             ) {
@@ -788,12 +828,72 @@ impl KvShmArenaManager {
             .collect()
     }
 
-    /// Returns total free slots across all enabled classes that are above reserve.
+    /// Verifies that every enabled class arena has `slot_count >= 4 + configured_reserve_slots`
+    /// before activating Tier 3 NVMe reserve slots (`§3.5`).
+    pub fn validate_nvme_reserve_capacity(&self) -> Result<(), KvArenaError> {
+        for arena in self.arenas.iter().flatten() {
+            let alloc = arena.allocator.lock();
+            let req = 4u32.saturating_add(alloc.configured_reserve_slots());
+            if alloc.slot_count() < req {
+                return Err(KvArenaError::InvalidConfig(format!(
+                    "class {:?} has slot_count={} < 4 + configured_reserve_slots({})",
+                    arena.slab_class,
+                    alloc.slot_count(),
+                    alloc.configured_reserve_slots()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Dynamically updates effective `reserve_slots` across all enabled classes when Tier 3 NVMe
+    /// activates (`KVADMIN NVME REOPEN`) or degrades (`disabled_degraded` / `runtime_degraded`).
+    pub fn set_nvme_active(&self, active: bool) {
+        for arena in self.arenas.iter().flatten() {
+            let mut alloc = arena.allocator.lock();
+            if active && alloc.slot_count() < 4u32.saturating_add(alloc.configured_reserve_slots())
+            {
+                alloc.set_nvme_active(false);
+            } else {
+                alloc.set_nvme_active(active);
+            }
+        }
+    }
+
+    /// Returns available free slots in each class's promotion reserve (`min(free_slots, reserve_slots)`, §3.8).
+    pub fn per_class_reserve_free_slots(&self) -> [u32; 3] {
+        let mut out = [0u32; 3];
+        for (idx, opt) in self.arenas.iter().enumerate() {
+            if let Some(arena) = opt {
+                out[idx] = arena.allocator.lock().promotion_reserve_free_slots();
+            }
+        }
+        out
+    }
+
+    /// Returns `(used_slots, slot_count, free_slots, reserve_slots)` per slab class.
+    pub fn class_slot_snapshots(&self) -> [(u32, u32, u32, u32); 3] {
+        let mut out = [(0u32, 0u32, 0u32, 0u32); 3];
+        for (idx, opt) in self.arenas.iter().enumerate() {
+            if let Some(arena) = opt {
+                let alloc = arena.allocator.lock();
+                out[idx] = (
+                    alloc.used_slots(),
+                    alloc.slot_count(),
+                    alloc.free_slots(),
+                    alloc.reserve_slots(),
+                );
+            }
+        }
+        out
+    }
+
+    /// Returns total free slots in the promotion reserve across all enabled classes.
     pub fn total_reserve_free_slots(&self) -> u64 {
         self.arenas
             .iter()
             .filter_map(Option::as_ref)
-            .map(|a| u64::from(a.allocator.lock().kvalloc_available_slots()))
+            .map(|a| u64::from(a.allocator.lock().promotion_reserve_free_slots()))
             .sum()
     }
 
@@ -1061,6 +1161,7 @@ fn create_arena_file(
     file_path: &Path,
     slot_count: u32,
     reserve_slots: u32,
+    configured_reserve_slots: u32,
     total_arena_bytes: u64,
     expected_uid: u32,
 ) -> Result<ShmArena, KvArenaError> {
@@ -1195,6 +1296,7 @@ fn create_arena_file(
         slab_class,
         slot_count,
         reserve_slots,
+        configured_reserve_slots,
     );
 
     Ok(ShmArena {
@@ -1209,7 +1311,6 @@ fn create_arena_file(
         slot_stride: slab_class.slot_stride(),
         slot_count,
         total_arena_bytes,
-        reserve_slots,
         allocator: Mutex::new(allocator),
         base_ptr,
         mapped_len,
@@ -1392,7 +1493,7 @@ mod tests {
         let mgr = KvShmArenaManager::create(cfg).expect("create");
         let arena = mgr.arena_by_class(KvSlabClass::Kv64KB).expect("64KB arena");
         assert_eq!(arena.slot_count, 15);
-        assert_eq!(arena.reserve_slots, 3);
+        assert_eq!(arena.reserve_slots(), 3);
 
         let mut alloc = arena.allocator.lock();
         // Requesting 13 leaves 2 < 3 reserve -> must reject atomically

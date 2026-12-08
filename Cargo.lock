@@ -443,7 +443,10 @@ dependencies = [
  "ahash",
  "blake3",
  "crc32fast",
+ "crossbeam-channel",
+ "kachedb-nvme",
  "kachedb-proto-tensor",
+ "kachedb-radix",
  "kachedb-shm",
  "log",
  "parking_lot",
@@ -463,6 +466,7 @@ dependencies = [
  "kachedb-core",
  "kachedb-hash",
  "kachedb-kv",
+ "kachedb-nvme",
  "kachedb-proto-resp",
  "kachedb-shm",
  "kachedb-vector",
@@ -516,10 +520,12 @@ dependencies = [
 name = "kachedb-radix"
 version = "0.5.0"
 dependencies = [
+ "ahash",
  "arc-swap",
  "criterion",
  "kachedb-core",
  "log",
+ "parking_lot",
  "smallvec",
  "thiserror",
 ]
@@ -535,6 +541,7 @@ dependencies = [
  "kachedb-hash",
  "kachedb-kv",
  "kachedb-net",
+ "kachedb-nvme",
  "kachedb-proto-resp",
  "kachedb-proto-tensor",
  "kachedb-radix",

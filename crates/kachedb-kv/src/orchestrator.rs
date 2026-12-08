@@ -1,14 +1,20 @@
-//! Tier-2 `KvCacheOrchestrator` enforcing deadlock-free lock hierarchy, atomic `op_table`,
-//! per-lease holds, `KVHANDOFF`, quarantine sweep, and metadata admission (`C-03`, `FR1.4`–`FR3.3`).
+//! Tier-2 & Tier-3 `KvCacheOrchestrator` enforcing deadlock-free 6-level lock hierarchy,
+//! atomic `op_table`, per-lease holds, `KVHANDOFF`, quarantine sweep, metadata admission,
+//! Clock-LRU eviction, watermark spilling, and async promotion (`C-03`, `C-04`, §3.2–§3.8).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use ahash::AHashMap;
+use kachedb_nvme::NvmeStore;
 use kachedb_proto_tensor::{
     GroupBlockKey, LogicalBlockKey, SglangOpaqueKey, compute_layer_group_range, validate_namespace,
 };
+use kachedb_radix::{KvRadixIndex, KvRadixPrefixMatch};
 use kachedb_shm::{
     ArenaDescriptor, KvArenaError, KvShmArenaManager, KvSlabClass, RamSlotRef, SlotAllocationState,
 };
@@ -18,19 +24,24 @@ use thiserror::Error;
 
 use crate::lease::{LeaseKind, LeaseTable, QuarantineState, SlotLease};
 use crate::manifest::{
-    BlockEntry, BlockEntryState, BlockManifest, ManifestKey, ManifestShard, NUM_MANIFEST_SHARDS,
-    ParsedManifestMeta, TierState,
+    BlockEntry, BlockEntryState, BlockLocation, BlockManifest, ManifestKey, ManifestMetadataCharge,
+    ManifestShard, NUM_MANIFEST_SHARDS, ParsedManifestMeta, RamSlotHandle,
+    compute_v1_radix_scope_key,
 };
-use crate::metrics::{KvCacheMetricsSnapshot, KvMetrics};
+use crate::metrics::{KvCacheMetricsSnapshot, KvMetrics, PaddedAtomicU64};
 use crate::session::{
     AllocSlotReply, HandoffLeaseReply, KvSession, LeaseBatchReply, LeasedBlockReply, LivenessState,
     OP_WINDOW_W, OpReceipt, OpState, RecoverReply, SessionOpRecord,
+};
+use crate::tier_coordinator::{
+    ClassClockRing, DetachedResources, PrefetchReply, PromoTicket, spawn_coordinator_worker,
 };
 
 /// Maximum keys or slots permitted in one KV control command (`C-03`, `BR3.1`).
 pub const MAX_KV_BATCH_ITEMS: usize = 256;
 /// Bounded number of empty unpinned manifests reclaimed synchronously during metadata admission (`BR2.3`).
 const METADATA_GC_BOUND_K: usize = 64;
+const METADATA_GC_INSPECT_K: usize = 256;
 
 /// Kernel-verified Unix peer identity attached to an `AF_UNIX` connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +58,8 @@ pub struct KvOrchestratorConfig {
     pub max_sessions: usize,
     pub max_active_leases: usize,
     pub lease_ttl_ms: u64,
+    pub high_watermark: u8,
+    pub low_watermark: u8,
 }
 
 impl Default for KvOrchestratorConfig {
@@ -56,6 +69,8 @@ impl Default for KvOrchestratorConfig {
             max_sessions: 256,
             max_active_leases: 65_536,
             lease_ttl_ms: 30_000,
+            high_watermark: 80,
+            low_watermark: 65,
         }
     }
 }
@@ -118,6 +133,16 @@ pub enum KvError {
     HandoffRejected,
     #[error("kv_batch_limit_exceeded")]
     BatchLimitExceeded,
+    #[error("kv_nvme_disabled")]
+    NvmeDisabled,
+    #[error("kv_nvme_already_active")]
+    NvmeAlreadyActive,
+    #[error("kv_nvme_reopen_in_progress")]
+    NvmeReopenInProgress,
+    #[error("kv_nvme_draining_capacity_exceeded")]
+    NvmeDrainingCapacityExceeded,
+    #[error("kv_nvme_io_error")]
+    NvmeIoError,
 }
 
 impl KvError {
@@ -142,6 +167,11 @@ impl KvError {
             Self::LeaseLimitExceeded => "kv_lease_limit_exceeded",
             Self::HandoffRejected => "kv_handoff_rejected",
             Self::BatchLimitExceeded => "kv_batch_limit_exceeded",
+            Self::NvmeDisabled => "kv_nvme_disabled",
+            Self::NvmeAlreadyActive => "kv_nvme_already_active",
+            Self::NvmeReopenInProgress => "kv_nvme_reopen_in_progress",
+            Self::NvmeDrainingCapacityExceeded => "kv_nvme_draining_capacity_exceeded",
+            Self::NvmeIoError => "kv_nvme_io_error",
         }
     }
 
@@ -161,7 +191,7 @@ enum OpClaimDecision {
 }
 
 struct WriteValidationPins<'a> {
-    orchestrator: &'a KvCacheOrchestrator,
+    orchestrator: &'a KvCoordinatorInner,
     groups: &'a [CommitGroupSpec],
 }
 
@@ -175,44 +205,108 @@ impl Drop for WriteValidationPins<'_> {
     }
 }
 
-/// Tier-2 shared-memory KV-cache orchestrator.
-///
-/// ## Lock Hierarchy (strictly acyclic — prevents AB-BA deadlocks)
-///
-/// 1. Release session locks before taking shard, entry, lease, or allocator locks.
-///    Commit publication briefly takes the session lock after the lease-table lock.
-/// 2. `ManifestShard` (`L2`) -> immutable `Arc<BlockManifest>` -> ascending `BlockEntry::state` (`L4`,
-///    ordered by `entry_id`) -> `LeaseTable` (`L5`) -> `ClassSlotAllocator` (`L6`).
+/// Shared interior state of [`KvCacheOrchestrator`].
+pub struct KvCoordinatorInner {
+    pub(crate) arena_mgr: Option<Arc<KvShmArenaManager>>,
+    pub(crate) nvme_store: Option<Arc<NvmeStore>>,
+    pub(crate) cfg: KvOrchestratorConfig,
+    pub(crate) shards: Vec<ManifestShard>,
+    metadata_gc_cursor: Mutex<(usize, u64)>,
+    pub(crate) radix_index: KvRadixIndex<Arc<BlockManifest>>,
+    pub(crate) class_rings: [Mutex<ClassClockRing>; 3],
+    pub(crate) nvme_ring: Mutex<ClassClockRing>,
+    pub(crate) inflight_spills_by_class: [PaddedAtomicU64; 3],
+    pub(crate) spill_free_targets: [AtomicU32; 3],
+    pub(crate) watermark_draining: [AtomicBool; 3],
+    pub(crate) inflight_promote_dsts: Mutex<AHashMap<u64, PromoTicket>>,
+    pub(crate) next_io_op_id: AtomicU64,
+    pub(crate) unproductive_retirement_swept: AtomicUsize,
+    pub(crate) retirement_pending: AtomicBool,
+    pub(crate) shutting_down: AtomicBool,
+    pub(crate) bg_signal: (Mutex<u64>, Condvar),
+    pub(crate) sessions: Mutex<HashMap<String, Arc<Mutex<KvSession>>>>,
+    pub(crate) lease_table: Mutex<LeaseTable>,
+    pub(crate) write_validation_done: Condvar,
+    pub(crate) next_lease_id: AtomicU64,
+    pub(crate) next_manifest_gen: AtomicU64,
+    pub(crate) boot_instant: Instant,
+    pub(crate) clock_offset_ms: AtomicU64,
+    pub(crate) metrics: Arc<KvMetrics>,
+    pub(crate) post_claim_hook: Mutex<Option<PostClaimHook>>,
+    #[cfg(test)]
+    pub(crate) commit_validation_delay_ms: AtomicU64,
+    #[cfg(test)]
+    pub(crate) pinned_validation_hook: Mutex<Option<PostClaimHook>>,
+}
+
+/// Tier-2 + Tier-3 KV-cache orchestrator (`C-03`, `C-04`, §3.2–§3.8).
 pub struct KvCacheOrchestrator {
-    arena_mgr: Option<Arc<KvShmArenaManager>>,
-    cfg: KvOrchestratorConfig,
-    shards: Vec<ManifestShard>,
-    sessions: Mutex<HashMap<String, Arc<Mutex<KvSession>>>>,
-    lease_table: Mutex<LeaseTable>,
-    write_validation_done: Condvar,
-    next_lease_id: AtomicU64,
-    next_manifest_gen: AtomicU64,
-    boot_instant: Instant,
-    clock_offset_ms: AtomicU64,
-    metrics: KvMetrics,
-    post_claim_hook: Mutex<Option<PostClaimHook>>,
-    #[cfg(test)]
-    commit_validation_delay_ms: AtomicU64,
-    #[cfg(test)]
-    pinned_validation_hook: Mutex<Option<PostClaimHook>>,
+    pub(crate) inner: Arc<KvCoordinatorInner>,
+    bg_worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Deref for KvCacheOrchestrator {
+    type Target = KvCoordinatorInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Drop for KvCacheOrchestrator {
+    fn drop(&mut self) {
+        self.shutdown(Duration::from_secs(2));
+    }
 }
 
 impl KvCacheOrchestrator {
-    /// Creates an enabled Tier-2 orchestrator backed by `arena_mgr`.
+    /// Creates an enabled Tier-2 RAM-only orchestrator backed by `arena_mgr`.
     pub fn new(arena_mgr: Arc<KvShmArenaManager>, cfg: KvOrchestratorConfig) -> Self {
+        Self::new_with_nvme(arena_mgr, None, cfg)
+    }
+
+    /// Creates an enabled Tier-2 + optional Tier-3 NVMe orchestrator (`C-04`, §3.4).
+    pub fn new_with_nvme(
+        arena_mgr: Arc<KvShmArenaManager>,
+        nvme_store: Option<Arc<NvmeStore>>,
+        cfg: KvOrchestratorConfig,
+    ) -> Self {
+        let nvme_active = nvme_store
+            .as_ref()
+            .is_some_and(|store| store.active_epoch().is_some());
+        arena_mgr.set_nvme_active(nvme_active);
+
         let mut shards = Vec::with_capacity(NUM_MANIFEST_SHARDS);
         for _ in 0..NUM_MANIFEST_SHARDS {
             shards.push(ManifestShard::default());
         }
-        Self {
+        let inner = Arc::new(KvCoordinatorInner {
             arena_mgr: Some(arena_mgr),
+            nvme_store,
             cfg,
             shards,
+            metadata_gc_cursor: Mutex::new((0, 0)),
+            radix_index: KvRadixIndex::new(),
+            class_rings: [
+                Mutex::new(ClassClockRing::default()),
+                Mutex::new(ClassClockRing::default()),
+                Mutex::new(ClassClockRing::default()),
+            ],
+            nvme_ring: Mutex::new(ClassClockRing::default()),
+            inflight_spills_by_class: Default::default(),
+            spill_free_targets: Default::default(),
+            watermark_draining: [
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+            ],
+            inflight_promote_dsts: Mutex::new(AHashMap::new()),
+            next_io_op_id: AtomicU64::new(1),
+            unproductive_retirement_swept: AtomicUsize::new(0),
+            retirement_pending: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            bg_signal: (Mutex::new(0), Condvar::new()),
             sessions: Mutex::new(HashMap::new()),
             lease_table: Mutex::new(LeaseTable::default()),
             write_validation_done: Condvar::new(),
@@ -220,12 +314,17 @@ impl KvCacheOrchestrator {
             next_manifest_gen: AtomicU64::new(1),
             boot_instant: Instant::now(),
             clock_offset_ms: AtomicU64::new(0),
-            metrics: KvMetrics::default(),
+            metrics: Arc::default(),
             post_claim_hook: Mutex::new(None),
             #[cfg(test)]
             commit_validation_delay_ms: AtomicU64::new(0),
             #[cfg(test)]
             pinned_validation_hook: Mutex::new(None),
+        });
+        let bg_worker = spawn_coordinator_worker(&inner);
+        Self {
+            inner,
+            bg_worker: Mutex::new(bg_worker),
         }
     }
 
@@ -236,10 +335,32 @@ impl KvCacheOrchestrator {
         for _ in 0..NUM_MANIFEST_SHARDS {
             shards.push(ManifestShard::default());
         }
-        Self {
+        let inner = Arc::new(KvCoordinatorInner {
             arena_mgr: None,
+            nvme_store: None,
             cfg,
             shards,
+            metadata_gc_cursor: Mutex::new((0, 0)),
+            radix_index: KvRadixIndex::new(),
+            class_rings: [
+                Mutex::new(ClassClockRing::default()),
+                Mutex::new(ClassClockRing::default()),
+                Mutex::new(ClassClockRing::default()),
+            ],
+            nvme_ring: Mutex::new(ClassClockRing::default()),
+            inflight_spills_by_class: Default::default(),
+            spill_free_targets: Default::default(),
+            watermark_draining: [
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+            ],
+            inflight_promote_dsts: Mutex::new(AHashMap::new()),
+            next_io_op_id: AtomicU64::new(1),
+            unproductive_retirement_swept: AtomicUsize::new(0),
+            retirement_pending: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            bg_signal: (Mutex::new(0), Condvar::new()),
             sessions: Mutex::new(HashMap::new()),
             lease_table: Mutex::new(LeaseTable::default()),
             write_validation_done: Condvar::new(),
@@ -247,15 +368,66 @@ impl KvCacheOrchestrator {
             next_manifest_gen: AtomicU64::new(1),
             boot_instant: Instant::now(),
             clock_offset_ms: AtomicU64::new(0),
-            metrics: KvMetrics::default(),
+            metrics: Arc::default(),
             post_claim_hook: Mutex::new(None),
             #[cfg(test)]
             commit_validation_delay_ms: AtomicU64::new(0),
             #[cfg(test)]
             pinned_validation_hook: Mutex::new(None),
+        });
+        Self {
+            inner,
+            bg_worker: Mutex::new(None),
         }
     }
 
+    /// Prevents late NVMe reopen and spill publication before the control thread is joined.
+    pub fn begin_shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
+        self.inner.notify_coordinator();
+        if let Some(ref store) = self.inner.nvme_store {
+            store.stop_admission();
+        }
+    }
+
+    /// Stops the background coordinator, detaches published disk slots, and drains NVMe.
+    pub fn shutdown(&self, timeout: Duration) {
+        let started = Instant::now();
+        self.begin_shutdown();
+        if let Some(h) = self.bg_worker.lock().take() {
+            let _ = h.join();
+        }
+        if let Some(ref store) = self.inner.nvme_store {
+            self.inner.detach_nvme_for_shutdown();
+            store.shutdown_drain(timeout.saturating_sub(started.elapsed()));
+        }
+    }
+
+    /// Executes `KVPREFETCH <session_id> <ns> <logical_key_digest...>` (`C-03`, §3.4).
+    pub fn kv_prefetch(
+        &self,
+        peer: PeerCreds,
+        session_id: &str,
+        namespace: &str,
+        logical_key_digests: &[[u8; 32]],
+    ) -> Result<PrefetchReply, KvError> {
+        self.inner
+            .kv_prefetch(peer, session_id, namespace, logical_key_digests)
+    }
+
+    /// Runs one coordinator maintenance tick synchronously (used in deterministic unit/integration tests).
+    pub fn run_maintenance_tick(&self) -> bool {
+        self.inner.run_maintenance_tick()
+    }
+
+    /// Initiates up to `target_spills` asynchronous `Ram -> Spilling` transfers in `slab_class`.
+    pub fn submit_spills_for_class(&self, slab_class: KvSlabClass, target_spills: usize) -> usize {
+        self.inner
+            .submit_spills_for_class(slab_class, target_spills)
+    }
+}
+
+impl KvCoordinatorInner {
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.arena_mgr.is_some()
@@ -266,11 +438,27 @@ impl KvCacheOrchestrator {
         self.arena_mgr.as_ref()
     }
 
+    #[inline]
+    pub fn nvme_store(&self) -> Option<&Arc<NvmeStore>> {
+        self.nvme_store.as_ref()
+    }
+
     /// Returns monotonic milliseconds since orchestrator boot (plus any test clock offset).
     #[inline]
     pub fn now_mono_ms(&self) -> u64 {
         let elapsed = self.boot_instant.elapsed().as_millis() as u64;
         elapsed.saturating_add(self.clock_offset_ms.load(Ordering::Relaxed))
+    }
+
+    /// Returns monotonic nanoseconds since orchestrator boot (plus any test clock offset).
+    #[inline]
+    pub fn now_mono_ns(&self) -> u64 {
+        let elapsed = self.boot_instant.elapsed().as_nanos() as u64;
+        let offset_ns = self
+            .clock_offset_ms
+            .load(Ordering::Relaxed)
+            .saturating_mul(1_000_000);
+        elapsed.saturating_add(offset_ns)
     }
 
     /// Advances the virtual monotonic clock for deterministic TTL expiry unit tests.
@@ -291,27 +479,123 @@ impl KvCacheOrchestrator {
         }
     }
 
-    /// Returns a lock-free metrics snapshot (`NFR5.1.1`).
+    /// Wait-free prefix lookup over the full-key `(engine_scheme, tokens)` RCU radix index,
+    /// stopping immediately at the first missing, `Empty`, or non-RAM block (§3.2).
+    pub fn radix_lookup_ready_prefix(
+        &self,
+        scope_key: [u8; 32],
+        engine_scheme: u8,
+        tokens: &[u32],
+        block_size: usize,
+    ) -> KvRadixPrefixMatch<Arc<BlockManifest>> {
+        self.radix_index
+            .lookup_ready_prefix(scope_key, engine_scheme, tokens, block_size, |m| {
+                m.is_all_ram_live()
+            })
+    }
+
+    /// Returns a lock-free metrics snapshot (`NFR5.1.1`, §3.8).
     pub fn metrics_snapshot(&self) -> KvCacheMetricsSnapshot {
-        let reserve_free = self
-            .arena_mgr
-            .as_ref()
-            .map_or(0, |mgr| mgr.total_reserve_free_slots());
+        let (reserve_free, reserve_by_class) = self.arena_mgr.as_ref().map_or((0, [0; 3]), |mgr| {
+            (
+                mgr.total_reserve_free_slots(),
+                mgr.per_class_reserve_free_slots(),
+            )
+        });
+        let nvme_snap = self.nvme_store.as_ref().map(|s| s.metrics_snapshot());
+
         KvCacheMetricsSnapshot {
+            kv_proto_version: 1,
+            kv_mode: self.current_kv_mode(),
+            kv_nvme_active_backend: nvme_snap
+                .as_ref()
+                .map_or("disabled", |n| n.kv_nvme_active_backend.as_str()),
+            kv_nvme_backend_gen: nvme_snap.as_ref().map_or(0, |n| n.kv_nvme_backend_gen),
             kv_tier2_blocks: self.metrics.tier2_blocks.load(),
             kv_tier2_bytes: self.metrics.tier2_bytes.load(),
+            kv_tier2_blocks_by_class: [
+                self.metrics.tier2_class_blocks[0].load(),
+                self.metrics.tier2_class_blocks[1].load(),
+                self.metrics.tier2_class_blocks[2].load(),
+            ],
+            kv_tier2_bytes_by_class: [
+                self.metrics.tier2_class_bytes[0].load(),
+                self.metrics.tier2_class_bytes[1].load(),
+                self.metrics.tier2_class_bytes[2].load(),
+            ],
             kv_tier2_held_bytes: self.metrics.tier2_held_bytes.load(),
             kv_tier2_quarantined_bytes: self.metrics.tier2_quarantined_bytes.load(),
             kv_tier2_reserve_free_slots: reserve_free,
+            kv_tier2_reserve_free_slots_by_class: reserve_by_class,
             kv_metadata_bytes: self.metrics.metadata_bytes.load(),
             kv_active_sessions: self.metrics.active_sessions.load(),
             kv_active_leases: self.metrics.active_leases.load(),
+            kv_tier3_blocks: self.metrics.tier3_blocks.load(),
+            kv_tier3_bytes: self.metrics.tier3_bytes.load(),
+            kv_nvme_reserved_disk_bytes: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_nvme_reserved_disk_bytes),
+            kv_nvme_draining_disk_bytes: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_nvme_draining_disk_bytes),
+            kv_inflight_spill_ops: nvme_snap.as_ref().map_or(0, |n| n.kv_inflight_spill_ops),
+            kv_inflight_spill_bytes: nvme_snap.as_ref().map_or(0, |n| n.kv_inflight_spill_bytes),
+            kv_inflight_promote_ops: nvme_snap.as_ref().map_or(0, |n| n.kv_inflight_promote_ops),
+            kv_inflight_promote_bytes: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_inflight_promote_bytes),
+            kv_spills_total: self.metrics.spills_total.load(),
+            kv_spills_cancelled_total: self.metrics.spills_cancelled_total.load(),
+            kv_promotions_total: self.metrics.promotions_total.load(),
+            kv_promotions_leased_total: self.metrics.promotions_leased_total.load(),
+            kv_promotions_unused_evictions: self.metrics.promotions_unused_evictions.load(),
+            kv_prefetch_hints_queued: self.metrics.prefetch_hints_queued.load(),
+            kv_prefetch_deduped: self.metrics.prefetch_deduped.load(),
+            kv_spill_queue_rejections: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_spill_queue_rejections),
+            kv_promote_queue_rejections: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_promote_queue_rejections),
+            kv_degraded_mode_rejections: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_degraded_mode_rejections),
+            kv_evictions_ram_total: self.metrics.evictions_ram_total.load(),
+            kv_evictions_nvme_total: self.metrics.evictions_nvme_total.load(),
+            kv_nvme_old_epoch_detached: self.metrics.nvme_old_epoch_detached.load(),
+            kv_evict_noprogress_pinned: self.metrics.evict_noprogress_pinned.load(),
+            kv_evict_noprogress_inflight: self.metrics.evict_noprogress_inflight.load(),
+            kv_evict_noprogress_queue_full: self.metrics.evict_noprogress_queue_full.load(),
             kv_offload_admission_drops: self.metrics.offload_admission_drops.load(),
             kv_metadata_admission_drops: self.metrics.metadata_admission_drops.load(),
+            kv_promotion_oom_drops: self.metrics.promotion_oom_drops.load(),
+            kv_nvme_runtime_io_errors: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_nvme_runtime_io_errors),
+            kv_nvme_read_errors: nvme_snap.as_ref().map_or(0, |n| n.kv_nvme_read_errors),
+            kv_nvme_write_errors: nvme_snap.as_ref().map_or(0, |n| n.kv_nvme_write_errors),
+            kv_nvme_crc_errors: nvme_snap.as_ref().map_or(0, |n| n.kv_nvme_crc_errors),
+            kv_nvme_device_read_us_p50: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_nvme_device_read_us_p50),
+            kv_nvme_device_read_us_p95: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_nvme_device_read_us_p95),
+            kv_nvme_device_read_us_p99: nvme_snap
+                .as_ref()
+                .map_or(0, |n| n.kv_nvme_device_read_us_p99),
+            kv_promote_e2e_us_p50: nvme_snap.as_ref().map_or(0, |n| n.kv_promote_e2e_us_p50),
+            kv_promote_e2e_us_p95: nvme_snap.as_ref().map_or(0, |n| n.kv_promote_e2e_us_p95),
+            kv_promote_e2e_us_p99: nvme_snap.as_ref().map_or(0, |n| n.kv_promote_e2e_us_p99),
         }
     }
 
-    fn require_arena_mgr(&self) -> Result<&Arc<KvShmArenaManager>, KvError> {
+    /// Formats the `# KVCache` observability section for `KVSTATS` and `INFO kvcache` (`C-08`, §3.8).
+    pub fn info_kvcache_section(&self) -> String {
+        self.metrics_snapshot().format_info_section()
+    }
+
+    pub(crate) fn require_arena_mgr(&self) -> Result<&Arc<KvShmArenaManager>, KvError> {
         self.arena_mgr.as_ref().ok_or(KvError::Disabled)
     }
 
@@ -369,7 +653,7 @@ impl KvCacheOrchestrator {
         Ok(HelloReply {
             proto_ver: 1,
             boot_epoch_id: mgr.boot_epoch_id(),
-            kv_mode: "ram_only",
+            kv_mode: self.current_kv_mode(),
             lease_ttl_ms: self.cfg.lease_ttl_ms,
             arenas: mgr.descriptors(),
         })
@@ -377,7 +661,7 @@ impl KvCacheOrchestrator {
 
     /// Verifies that `session_id` exists, is `Alive`, matches kernel `peer.(uid, pid)`,
     /// and (when `expected_ns` is `Some`) matches `namespace_scope`.
-    fn resolve_session(
+    pub(crate) fn resolve_session(
         &self,
         peer: PeerCreds,
         session_id: &str,
@@ -648,9 +932,17 @@ impl KvCacheOrchestrator {
 
         self.maybe_run_post_claim_hook(session_id, client_op_id);
 
+        // In RAM-only or degraded NVMe mode, synchronously evict cold unheld `Ram` blocks
+        // via the cursor-advancing Clock-LRU scan when `free_slots < count` (§3.5).
+        let avail_before = arena.allocator.lock().kvalloc_available_slots() as usize;
+        if avail_before < count && !self.is_nvme_active() {
+            self.evict_ram_for_kvalloc(slab_class, count - avail_before);
+        }
+
         // Lock order: LeaseTable (L5) -> ClassSlotAllocator (L6).
         let now = self.now_mono_ms();
         let expires_at = now.saturating_add(self.cfg.lease_ttl_ms);
+        let mut spill_free_target = None;
         let allocated_result: Result<Vec<SlotLease>, KvError> = (|| {
             let mut lt = self.lease_table.lock();
             if lt.len().saturating_add(count) > self.cfg.max_active_leases {
@@ -658,8 +950,12 @@ impl KvCacheOrchestrator {
             }
             let allocated = match arena.allocator.lock().alloc_for_kvalloc(count) {
                 Ok(slots) => slots,
-                Err(KvArenaError::RamExhausted { .. }) => {
+                Err(KvArenaError::RamExhausted { reserve, .. }) => {
                     self.metrics.offload_admission_drops.fetch_add(1);
+                    let target = reserve.saturating_add(count as u32);
+                    if target <= arena.slot_count {
+                        spill_free_target = Some(target);
+                    }
                     return Err(KvError::RamExhausted);
                 }
                 Err(_) => return Err(KvError::RamExhausted),
@@ -706,6 +1002,11 @@ impl KvCacheOrchestrator {
         let leases = match allocated_result {
             Ok(v) => v,
             Err(err) => {
+                if let Some(target) = spill_free_target
+                    && self.is_nvme_active()
+                {
+                    self.request_spill_capacity(slab_class.as_u8() as usize, target);
+                }
                 self.clear_inflight_on_error(&sess_arc, client_op_id);
                 return Err(err);
             }
@@ -837,6 +1138,7 @@ impl KvCacheOrchestrator {
         }
 
         // 1. Validate canonical `manifest_meta_bytes` digest and namespace scope (`BR2.1`/`BR2.2`).
+        let mut parent_manifest_key = None;
         let (
             parsed_meta,
             num_layers,
@@ -885,6 +1187,7 @@ impl KvCacheOrchestrator {
                     {
                         return Err(KvError::ParentMismatch);
                     }
+                    parent_manifest_key = Some(parent_key);
                 }
                 let nl = key.num_layers;
                 let dt = key.dtype;
@@ -1045,10 +1348,56 @@ impl KvCacheOrchestrator {
         #[cfg(test)]
         self.advance_clock_ms_for_test(self.commit_validation_delay_ms.load(Ordering::Relaxed));
 
-        // 4. Synchronously reserve exact metadata bytes against `kv_metadata_max_mb` (bounded GC K=64).
+        // 4. Reserve the manifest and the topology it will add, serialized with
+        // radix publication and pruning. Run at most one sweep outside those locks.
         let needed_meta =
             BlockManifest::compute_metadata_bytes(namespace, &parsed_meta, expected_groups);
-        self.reserve_metadata_bytes(needed_meta)?;
+        let radix_scope = match &parsed_meta {
+            ParsedManifestMeta::V1(key) => Some(compute_v1_radix_scope_key(key)),
+            ParsedManifestMeta::V2(_) => None,
+        };
+        let mut swept_metadata = false;
+        let (radix_guard, parent_radix_node, radix_bytes) = loop {
+            let radix_guard = radix_scope.map(|_| self.radix_index.lock_writer());
+            let parent_radix_node = if let Some(parent_key) = &parent_manifest_key {
+                let parent_map = self.shards[parent_key.shard_index()].map.read();
+                Some(
+                    parent_map
+                        .get(parent_key)
+                        .filter(|parent| !parent.superseded.load(Ordering::Acquire))
+                        .and_then(|parent| parent.radix_node.lock().upgrade())
+                        .ok_or(KvError::ParentMismatch)?,
+                )
+            } else {
+                None
+            };
+            let radix_bytes = match (&radix_guard, radix_scope, &parsed_meta) {
+                (Some(guard), Some(scope), ParsedManifestMeta::V1(key)) => {
+                    self.radix_index.child_insertion_bytes(
+                        guard,
+                        scope,
+                        parent_radix_node.as_ref(),
+                        key.engine_scheme as u8,
+                        &key.tokens,
+                    ) as u64
+                }
+                _ => 0,
+            };
+            if self.metrics.metadata_bytes.try_reserve_up_to(
+                needed_meta.saturating_add(radix_bytes),
+                self.cfg.metadata_max_bytes,
+            ) {
+                break (radix_guard, parent_radix_node, radix_bytes);
+            }
+            drop(parent_radix_node);
+            drop(radix_guard);
+            if swept_metadata {
+                self.metrics.metadata_admission_drops.fetch_add(1);
+                return Err(KvError::MetadataExhausted);
+            }
+            self.sweep_metadata();
+            swept_metadata = true;
+        };
 
         let mkey = ManifestKey {
             namespace: namespace.to_string(),
@@ -1056,8 +1405,9 @@ impl KvCacheOrchestrator {
             key_digest: logical_key_digest,
         };
         let shard = &self.shards[mkey.shard_index()];
+        let now_ns = self.now_mono_ns();
 
-        // Lock hierarchy: ManifestShard (L2) -> LeaseTable (L5) -> ClassSlotAllocator (L6).
+        // Radix writer (L1) -> manifest shard (L2) -> lease table (L5) -> allocator (L6).
         let (manifest_gen, old_manifest) = {
             let mut shard_map = shard.map.write();
             let mut lt = self.lease_table.lock();
@@ -1081,14 +1431,18 @@ impl KvCacheOrchestrator {
                 Err(KvError::InvalidHeader)
             };
             if let Err(err) = result {
-                self.metrics.metadata_bytes.fetch_sub_sat(needed_meta);
+                self.metrics
+                    .metadata_bytes
+                    .fetch_sub_sat(needed_meta.saturating_add(radix_bytes));
                 return Err(err);
             }
 
             // Allocate the generation under the same shard lock that serializes publication.
             let manifest_gen = self.next_manifest_gen.fetch_add(1, Ordering::Relaxed);
-            let unfinalized_entries =
-                Arc::new(std::sync::atomic::AtomicUsize::new(verified_groups.len()));
+            let metadata_charge = Arc::new(ManifestMetadataCharge {
+                metrics: Arc::clone(&self.metrics),
+                bytes: needed_meta,
+            });
             let mut entries = Vec::with_capacity(verified_groups.len());
             for vg in &verified_groups {
                 entries.push(Arc::new(BlockEntry {
@@ -1096,14 +1450,22 @@ impl KvCacheOrchestrator {
                     manifest_gen,
                     group_key_digest: vg.group_key_digest,
                     layer_group_id: vg.spec.layer_group_id,
-                    manifest_unfinalized_entries: Arc::clone(&unfinalized_entries),
-                    manifest_metadata_bytes: needed_meta,
+                    slab_class: vg.slab_class,
+                    payload_bytes: vg.spec.payload_bytes,
+                    last_accessed_ns: AtomicU64::new(now_ns),
+                    clock_ref: AtomicBool::new(true),
+                    ever_in_nvme_ring: AtomicBool::new(false),
+                    _metadata_charge: Arc::clone(&metadata_charge),
                     state: Mutex::new(BlockEntryState {
-                        tier_state: TierState::Ram,
-                        published_slot_ref: Some(vg.slot_ref),
-                        slot_generation: vg.slot_generation,
-                        payload_bytes: vg.spec.payload_bytes,
-                        crc32: vg.spec.crc32,
+                        location: BlockLocation::Ram(RamSlotHandle {
+                            slot_ref: vg.slot_ref,
+                            slab_class: vg.slab_class,
+                            generation: vg.slot_generation,
+                            payload_bytes: vg.spec.payload_bytes,
+                            crc32: vg.spec.crc32,
+                        }),
+                        in_flight_op_id: None,
+                        unleased_promotion: false,
                         superseded: false,
                         retired_finalized: false,
                         hold_ids: SmallVec::new(),
@@ -1121,7 +1483,27 @@ impl KvCacheOrchestrator {
                 entries,
                 superseded: AtomicBool::new(false),
                 total_metadata_bytes: needed_meta,
+                _metadata_charge: metadata_charge,
+                radix_node: Mutex::new(std::sync::Weak::new()),
             });
+
+            // Link `key_version == 1` into `KvRadixIndex` BEFORE publishing `new_manifest` into
+            // `shard_map` so concurrent child commits can upgrade the node reference.
+            if let (Some(rg), Some(scope_key), ParsedManifestMeta::V1(v1_meta)) =
+                (&radix_guard, radix_scope, &new_manifest.parsed_meta)
+            {
+                let (rnode, _, added_radix_bytes) = self.radix_index.upsert_child_with_guard(
+                    rg,
+                    scope_key,
+                    parent_radix_node.as_ref(),
+                    v1_meta.engine_scheme as u8,
+                    &v1_meta.tokens,
+                    logical_key_digest,
+                    Arc::clone(&new_manifest),
+                );
+                *new_manifest.radix_node.lock() = Arc::downgrade(&rnode);
+                debug_assert_eq!(radix_bytes, added_radix_bytes as u64);
+            }
 
             // Transition every slot `Writing -> PublishedRam` and consume write leases.
             let mut published_bytes = 0u64;
@@ -1139,7 +1521,11 @@ impl KvCacheOrchestrator {
                         .tier2_held_bytes
                         .fetch_sub_sat(removed.slab_class.slot_stride());
                 }
-                published_bytes += vg.slab_class.slot_stride();
+                let c = vg.slab_class.as_u8() as usize;
+                let stride = vg.slab_class.slot_stride();
+                self.metrics.tier2_class_blocks[c].fetch_add(1);
+                self.metrics.tier2_class_bytes[c].fetch_add(stride);
+                published_bytes += stride;
             }
 
             self.metrics
@@ -1147,18 +1533,39 @@ impl KvCacheOrchestrator {
                 .fetch_add(verified_groups.len() as u64);
             self.metrics.tier2_bytes.fetch_add(published_bytes);
 
-            (manifest_gen, shard_map.insert(mkey, new_manifest))
+            // Register before releasing the shard write lock so no replacement or GC
+            // can retire an entry before it is tracked.
+            for entry in &new_manifest.entries {
+                let c = entry.slab_class.as_u8() as usize;
+                self.class_rings[c].lock().push(entry);
+            }
+            let prev = shard_map.insert(mkey.clone(), new_manifest);
+            let mut gc_order = shard.gc_order.lock();
+            if let Some(prior) = &prev {
+                gc_order.remove(&prior.manifest_gen);
+            }
+            gc_order.insert(manifest_gen, mkey);
+            (manifest_gen, prev)
         };
+        drop(radix_guard);
 
-        // Supersede any prior manifest and immediately finalize entries that have zero active holds.
-        // Metadata bytes are released when the last superseded entry of `prior` finalizes (`F-03`).
+        // Supersede any prior manifest and finalize entries that have zero active holds or in-flight I/O.
+        // Detached handles are freed strictly outside `entry.state` (`C-04`).
         if let Some(prior) = old_manifest {
             prior.superseded.store(true, Ordering::Release);
+            let mut detached = DetachedResources::default();
             for entry in &prior.entries {
                 let mut st = entry.state.lock();
                 st.superseded = true;
-                self.try_finalize_if_retired_locked(mgr, entry, &mut st);
+                self.try_finalize_if_retired_into(entry, &mut st, &mut detached);
             }
+            detached.reclaim(self);
+        }
+
+        if self.is_nvme_active()
+            && (self.any_class_below_reserve() || self.any_class_above_high_watermark())
+        {
+            self.notify_coordinator();
         }
 
         Ok(manifest_gen)
@@ -1189,96 +1596,67 @@ impl KvCacheOrchestrator {
         Ok(())
     }
 
-    fn reserve_metadata_bytes(&self, needed: u64) -> Result<(), KvError> {
-        if self
-            .metrics
-            .metadata_bytes
-            .try_reserve_up_to(needed, self.cfg.metadata_max_bytes)
-        {
-            return Ok(());
-        }
+    /// Bounds both the candidates inspected and the leaves removed by a commit.
+    fn sweep_metadata(&self) -> usize {
+        use std::ops::Bound::{Excluded, Unbounded};
 
-        // Bounded synchronous GC of up to K = 64 empty unpinned manifests (`BR2.3`).
+        let mut cursor = self.metadata_gc_cursor.lock();
+        let mut inspected = 0usize;
         let mut reclaimed_count = 0usize;
-        for shard in &self.shards {
-            if reclaimed_count >= METADATA_GC_BOUND_K {
+        for _ in 0..NUM_MANIFEST_SHARDS {
+            if inspected == METADATA_GC_INSPECT_K || reclaimed_count == METADATA_GC_BOUND_K {
                 break;
             }
-            let mut map = shard.map.write();
-            let mut to_remove = Vec::new();
-            for (k, m) in map.iter() {
-                if reclaimed_count + to_remove.len() >= METADATA_GC_BOUND_K {
-                    break;
+            let shard = &self.shards[cursor.0];
+            // Match publication's lock order and keep the radix writer through cleanup.
+            let radix_guard = self.radix_index.lock_writer();
+            let removed_batch = {
+                let mut map = shard.map.write();
+                let mut order = shard.gc_order.lock();
+                let mut to_remove = Vec::new();
+                for (&generation, key) in order.range((Excluded(cursor.1), Unbounded)) {
+                    cursor.1 = generation;
+                    inspected += 1;
+                    if map.get(key).is_some_and(|manifest| {
+                        manifest.is_empty_and_unheld() && manifest.is_radix_leaf_or_unlinked()
+                    }) {
+                        to_remove.push(generation);
+                    }
+                    if inspected == METADATA_GC_INSPECT_K
+                        || reclaimed_count + to_remove.len() == METADATA_GC_BOUND_K
+                    {
+                        break;
+                    }
                 }
-                if m.is_empty_and_unheld() {
-                    to_remove.push(k.clone());
+                if inspected < METADATA_GC_INSPECT_K
+                    && reclaimed_count + to_remove.len() < METADATA_GC_BOUND_K
+                {
+                    *cursor = ((cursor.0 + 1) % NUM_MANIFEST_SHARDS, 0);
                 }
-            }
-            for k in to_remove {
-                if let Some(removed) = map.remove(&k) {
-                    self.metrics
-                        .metadata_bytes
-                        .fetch_sub_sat(removed.total_metadata_bytes);
-                    reclaimed_count += 1;
+                to_remove
+                    .into_iter()
+                    .filter_map(|generation| {
+                        order.remove(&generation).and_then(|key| map.remove(&key))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for removed in removed_batch {
+                let node = removed.radix_node.lock().upgrade();
+                let freed_radix = node.as_ref().map_or(0, |node| {
+                    self.radix_index.clear_and_prune_node_with_guard(
+                        &radix_guard,
+                        node,
+                        |current| Arc::ptr_eq(current, &removed),
+                    )
+                });
+                for entry in &removed.entries {
+                    self.untrack_clock_entry(entry.slab_class, entry.entry_id);
                 }
-            }
-            if self
-                .metrics
-                .metadata_bytes
-                .try_reserve_up_to(needed, self.cfg.metadata_max_bytes)
-            {
-                return Ok(());
+                self.metrics.metadata_bytes.fetch_sub_sat(freed_radix);
+                reclaimed_count += 1;
             }
         }
-
-        if self
-            .metrics
-            .metadata_bytes
-            .try_reserve_up_to(needed, self.cfg.metadata_max_bytes)
-        {
-            Ok(())
-        } else {
-            self.metrics.metadata_admission_drops.fetch_add(1);
-            Err(KvError::MetadataExhausted)
-        }
-    }
-
-    /// Reclaims a superseded `BlockEntry`'s physical slot at most once when zero holds remain.
-    /// Caller MUST hold `entry.state` lock (L4). Acquires `ClassSlotAllocator` (L6).
-    fn try_finalize_if_retired_locked(
-        &self,
-        mgr: &Arc<KvShmArenaManager>,
-        entry: &BlockEntry,
-        st: &mut BlockEntryState,
-    ) {
-        if !st.superseded || st.retired_finalized || !st.hold_ids.is_empty() {
-            return;
-        }
-        st.retired_finalized = true;
-        st.tier_state = TierState::Empty;
-        if let Some(slot_ref) = st.published_slot_ref.take()
-            && let Some(arena) = mgr.arena(slot_ref.arena_id)
-            && arena
-                .allocator
-                .lock()
-                .free_retired_published_slot(slot_ref.slot_index)
-                .unwrap_or(false)
-        {
-            self.metrics.tier2_blocks.fetch_sub_sat(1);
-            self.metrics
-                .tier2_bytes
-                .fetch_sub_sat(arena.slab_class.slot_stride());
-        }
-        // Release the retired manifest's metadata charge once its final entry finalizes (`F-03`).
-        if entry
-            .manifest_unfinalized_entries
-            .fetch_sub(1, Ordering::AcqRel)
-            == 1
-        {
-            self.metrics
-                .metadata_bytes
-                .fetch_sub_sat(entry.manifest_metadata_bytes);
-        }
+        inspected
     }
 
     // ─── KVABORT ──────────────────────────────────────────────────────────────
@@ -1386,7 +1764,7 @@ impl KvCacheOrchestrator {
         expected_start_pos: u64,
         logical_key_digests: &[[u8; 32]],
     ) -> Result<LeaseBatchReply, KvError> {
-        let mgr = self.require_arena_mgr()?;
+        let _ = self.require_arena_mgr()?;
         let sess_arc = self.resolve_session(peer, session_id, Some(namespace))?;
         if logical_key_digests.len() > MAX_KV_BATCH_ITEMS {
             return Err(KvError::BatchLimitExceeded);
@@ -1416,6 +1794,7 @@ impl KvCacheOrchestrator {
         self.maybe_run_post_claim_hook(session_id, client_op_id);
 
         let now = self.now_mono_ms();
+        let now_ns = self.now_mono_ns();
         let expires_at = now.saturating_add(self.cfg.lease_ttl_ms);
 
         let mut prev_digest = expected_prev_digest;
@@ -1461,9 +1840,9 @@ impl KvCacheOrchestrator {
             block_entries.sort_by_key(|e| e.entry_id);
 
             let mut entry_guards: Vec<_> = block_entries.iter().map(|e| e.state.lock()).collect();
-            let all_ram = entry_guards.iter().all(|st| {
-                !st.superseded && st.tier_state == TierState::Ram && st.published_slot_ref.is_some()
-            });
+            let all_ram = entry_guards
+                .iter()
+                .all(|st| !st.superseded && st.peek_leaseable_ram().is_some());
             if !all_ram {
                 break;
             }
@@ -1473,7 +1852,6 @@ impl KvCacheOrchestrator {
             if lt.len().saturating_add(group_count) > self.cfg.max_active_leases {
                 drop(lt);
                 drop(entry_guards);
-                // Roll back leases acquired for earlier blocks only? Wait: spec says lease limit returns error.
                 if leased_blocks.is_empty() {
                     self.clear_inflight_on_error(&sess_arc, client_op_id);
                     return Err(KvError::LeaseLimitExceeded);
@@ -1483,13 +1861,15 @@ impl KvCacheOrchestrator {
 
             let mut group_replies = Vec::with_capacity(group_count);
             for (idx, st) in entry_guards.iter_mut().enumerate() {
-                let Some(slot_ref) = st.published_slot_ref else {
-                    unreachable!("checked all_ram above");
+                let Some((ram_handle, was_unleased_promo)) = st.lease_ram_cancelling_spill() else {
+                    break;
                 };
-                let slab_class = mgr
-                    .arena(slot_ref.arena_id)
-                    .map(|a| a.slab_class)
-                    .unwrap_or(KvSlabClass::Kv64KB);
+                if was_unleased_promo {
+                    self.metrics.promotions_leased_total.fetch_add(1);
+                }
+                block_entries[idx].touch(now_ns);
+
+                let slab_class = ram_handle.slab_class;
                 let lease_id = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
                 let had_holds = !st.hold_ids.is_empty();
                 st.hold_ids.push(lease_id);
@@ -1507,15 +1887,15 @@ impl KvCacheOrchestrator {
                     origin_client_op_id: client_op_id,
                     handed_off: false,
                     namespace: namespace.to_string(),
-                    slot_ref,
-                    slot_generation: st.slot_generation,
+                    slot_ref: ram_handle.slot_ref,
+                    slot_generation: ram_handle.generation,
                     slab_class,
                     lease_kind: LeaseKind::Read,
                     manifest_gen: Some(manifest.manifest_gen),
                     logical_idx: Some(logical_idx),
                     layer_group_id: Some(block_entries[idx].layer_group_id),
-                    payload_bytes: st.payload_bytes,
-                    crc32: st.crc32,
+                    payload_bytes: ram_handle.payload_bytes,
+                    crc32: ram_handle.crc32,
                     entry: Some(Arc::clone(&block_entries[idx])),
                     expires_at_mono_ms: expires_at,
                     quarantine_state: QuarantineState::Active,
@@ -1662,6 +2042,13 @@ impl KvCacheOrchestrator {
                     && l.namespace == namespace
                     && l.quarantine_state == QuarantineState::Active
                     && now < l.expires_at_mono_ms
+                    && l.entry.as_ref().is_some_and(|entry| {
+                        unique_entries
+                            .binary_search_by_key(&entry.entry_id, |e| e.entry_id)
+                            .is_ok_and(|idx| {
+                                !matches!(entry_guards[idx].location, BlockLocation::InvalidRam(_))
+                            })
+                    })
             });
             if !valid {
                 drop(lt);
@@ -1749,9 +2136,9 @@ impl KvCacheOrchestrator {
         holder_op: Option<u64>,
         read_lease_ids: &[u64],
     ) -> usize {
-        let Some(mgr) = self.arena_mgr.as_ref() else {
+        if self.arena_mgr.is_none() {
             return 0;
-        };
+        }
         // Phase 1: snapshot `BlockEntry` for EVERY requested read `lease_id` regardless of current
         // `holder_session_id` so a concurrent `KVHANDOFF` into `session_id` between Phase 1 and
         // Phase 2 can never orphan a hold ID in `BlockEntryState::hold_ids` (`F-01`).
@@ -1804,6 +2191,7 @@ impl KvCacheOrchestrator {
         }
 
         let mut released_count = removed_leases.len();
+        let mut detached = DetachedResources::default();
         for (lease, released_last_q) in removed_leases {
             self.metrics.active_leases.fetch_sub_sat(1);
             let stride = lease.slab_class.slot_stride();
@@ -1819,11 +2207,12 @@ impl KvCacheOrchestrator {
                 }
                 if st.hold_ids.is_empty() {
                     self.metrics.tier2_held_bytes.fetch_sub_sat(stride);
-                    self.try_finalize_if_retired_locked(mgr, entry, st);
+                    self.try_finalize_if_retired_into(entry, st, &mut detached);
                 }
             }
         }
         drop(entry_guards);
+        detached.reclaim(self);
 
         if !retry_ids.is_empty() {
             released_count += self.release_read_leases_internal(session_id, holder_op, &retry_ids);
@@ -2182,6 +2571,7 @@ impl KvCacheOrchestrator {
             }
 
             total += removed.len();
+            let mut detached = DetachedResources::default();
             for (lease, released_last_q) in removed {
                 self.metrics.active_leases.fetch_sub_sat(1);
                 let stride = lease.slab_class.slot_stride();
@@ -2197,10 +2587,12 @@ impl KvCacheOrchestrator {
                     }
                     if st.hold_ids.is_empty() {
                         self.metrics.tier2_held_bytes.fetch_sub_sat(stride);
-                        self.try_finalize_if_retired_locked(mgr, entry, st);
+                        self.try_finalize_if_retired_into(entry, st, &mut detached);
                     }
                 }
             }
+            drop(entry_guards);
+            detached.reclaim(self);
         }
 
         total
@@ -3177,6 +3569,128 @@ mod tests {
     }
 
     #[test]
+    fn child_commit_rejects_parent_pruned_during_payload_validation() {
+        use std::sync::mpsc::sync_channel;
+
+        let env = TestEnv::new("pruned_parent", KvOrchestratorConfig::default());
+        let orch = &env.orch;
+        let worker = peer(82);
+        orch.kv_hello(worker, 1, "worker", "default").unwrap();
+        let slots = orch.kv_alloc(worker, "worker", 1, "default", 0, 2).unwrap();
+        let parent = sample_v1_key(0, [0; 32], vec![1, 2]);
+        let parent_digest = parent.digest().unwrap();
+        let parent_group = write_valid_group_slot(
+            &env.mgr,
+            &slots[0],
+            parent_digest,
+            0,
+            1,
+            2,
+            KvLayout::VllmV1,
+            1,
+        );
+        orch.kv_commit(
+            worker,
+            "worker",
+            2,
+            "default",
+            1,
+            parent_digest,
+            1,
+            &parent.encode_canonical().unwrap(),
+            &[parent_group],
+        )
+        .unwrap();
+
+        let child = sample_v1_key(2, parent_digest, vec![3, 4]);
+        let child_digest = child.digest().unwrap();
+        let child_meta = child.encode_canonical().unwrap();
+        let child_group = write_valid_group_slot(
+            &env.mgr,
+            &slots[1],
+            child_digest,
+            0,
+            1,
+            2,
+            KvLayout::VllmV1,
+            2,
+        );
+        let (pinned, validation_started) = sync_channel(1);
+        let (resume, resume_rx) = sync_channel(1);
+        let resume_rx = Mutex::new(resume_rx);
+        *orch.pinned_validation_hook.lock() = Some(Arc::new(move |_, op| {
+            if op == 3 {
+                pinned.send(()).unwrap();
+                resume_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+        }));
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                orch.kv_commit(
+                    worker,
+                    "worker",
+                    3,
+                    "default",
+                    1,
+                    child_digest,
+                    1,
+                    &child_meta,
+                    &[child_group],
+                )
+            });
+            validation_started
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(orch.evict_ram_for_kvalloc(KvSlabClass::Kv64KB, 1), 1);
+            orch.sweep_metadata();
+            assert_eq!(orch.radix_index.topology_node_count(), 0);
+            resume.send(()).unwrap();
+            assert_eq!(pending.join().unwrap(), Err(KvError::ParentMismatch));
+        });
+        assert_eq!(orch.metrics.metadata_bytes.load(), 0);
+        assert_eq!(orch.class_rings[0].lock().len(), 0);
+        assert_eq!(
+            orch.kv_abort(worker, "worker", "default", true, &[slots[1].lease_id]),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn repeated_replacement_below_watermark_keeps_clock_ring_bounded() {
+        let env = TestEnv::new("bounded_clock_ring", KvOrchestratorConfig::default());
+        let orch = &env.orch;
+        let worker = peer(83);
+        orch.kv_hello(worker, 1, "worker", "default").unwrap();
+        let key = sample_v1_key(0, [0; 32], vec![1, 2]);
+        let digest = key.digest().unwrap();
+        let meta = key.encode_canonical().unwrap();
+
+        for id in (1..200).step_by(2) {
+            let slots = orch
+                .kv_alloc(worker, "worker", id, "default", 0, 1)
+                .unwrap();
+            let group =
+                write_valid_group_slot(&env.mgr, &slots[0], digest, 0, 1, 2, KvLayout::VllmV1, 1);
+            orch.kv_commit(
+                worker,
+                "worker",
+                id + 1,
+                "default",
+                1,
+                digest,
+                1,
+                &meta,
+                &[group],
+            )
+            .unwrap();
+            assert_eq!(orch.class_rings[0].lock().len(), 1);
+        }
+    }
+
+    #[test]
     fn kvcommit_recover_returns_committed_manifest_gen() {
         let env = TestEnv::new("rec_commit", KvOrchestratorConfig::default());
         env.orch.kv_hello(peer(81), 1, "w1", "default").unwrap();
@@ -3276,7 +3790,7 @@ mod tests {
             let shard = &env.orch.shards[mkey.shard_index()];
             let manifest = shard.map.read().get(&mkey).cloned().unwrap();
             let mut st = manifest.entries[0].state.lock();
-            st.tier_state = TierState::Empty;
+            st.location = BlockLocation::Empty;
         }
 
         // Committing manifest 2 succeeds by synchronously GC'ing the empty manifest 1!
@@ -3293,6 +3807,93 @@ mod tests {
             .kv_commit(peer(82), "w1", 4, "default", 2, d1, 1, &m1, &[g1])
             .unwrap();
         assert_eq!(gen2, 2);
+    }
+
+    #[test]
+    fn metadata_gc_resumes_after_its_inspection_budget() {
+        let env = TestEnv::new("metacursor", KvOrchestratorConfig::default());
+        let worker = peer(83);
+        env.orch.kv_hello(worker, 1, "w1", "default").unwrap();
+        let key = sample_v2_key("live-page");
+        let digest = key.digest().unwrap();
+        let alloc = env.orch.kv_alloc(worker, "w1", 1, "default", 0, 1).unwrap();
+        let group = write_valid_group_slot(
+            &env.mgr,
+            &alloc[0],
+            digest,
+            0,
+            1,
+            1,
+            KvLayout::SglangHiCache,
+            1,
+        );
+        env.orch
+            .kv_commit(
+                worker,
+                "w1",
+                2,
+                "default",
+                2,
+                digest,
+                1,
+                &key.encode_canonical().unwrap(),
+                &[group],
+            )
+            .unwrap();
+
+        let live_key = ManifestKey {
+            namespace: "default".into(),
+            key_version: 2,
+            key_digest: digest,
+        };
+        let shard_idx = live_key.shard_index();
+        let shard = &env.orch.shards[shard_idx];
+        let mut tail_key = live_key.clone();
+        {
+            let mut map = shard.map.write();
+            let mut order = shard.gc_order.lock();
+            let live = Arc::clone(&map[&live_key]);
+            // Put a reclaimable record after a full batch of occupied candidates in one shard.
+            for generation in 2..=(METADATA_GC_INSPECT_K as u64 + 1) {
+                let mut mkey = live_key.clone();
+                mkey.key_digest[1..9].copy_from_slice(&generation.to_le_bytes());
+                assert_ne!(mkey, live_key);
+                let entries = if generation <= METADATA_GC_INSPECT_K as u64 {
+                    live.entries.clone()
+                } else {
+                    tail_key = mkey.clone();
+                    Vec::new()
+                };
+                map.insert(
+                    mkey.clone(),
+                    Arc::new(BlockManifest {
+                        manifest_gen: generation,
+                        namespace: mkey.namespace.clone(),
+                        key_version: mkey.key_version,
+                        key_digest: mkey.key_digest,
+                        expected_groups: entries.len() as u16,
+                        parsed_meta: ParsedManifestMeta::V2(Box::new(key.clone())),
+                        entries,
+                        superseded: AtomicBool::new(false),
+                        total_metadata_bytes: 0,
+                        _metadata_charge: Arc::new(ManifestMetadataCharge {
+                            metrics: Arc::clone(&env.orch.metrics),
+                            bytes: 0,
+                        }),
+                        radix_node: Mutex::new(std::sync::Weak::new()),
+                    }),
+                );
+                order.insert(generation, mkey);
+            }
+        }
+        assert_eq!(env.orch.sweep_metadata(), METADATA_GC_INSPECT_K);
+        assert!(shard.map.read().contains_key(&tail_key));
+        assert_eq!(
+            *env.orch.metadata_gc_cursor.lock(),
+            (shard_idx, METADATA_GC_INSPECT_K as u64)
+        );
+        assert!(env.orch.sweep_metadata() <= METADATA_GC_INSPECT_K);
+        assert!(!shard.map.read().contains_key(&tail_key));
     }
 
     #[test]

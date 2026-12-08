@@ -7,10 +7,12 @@ license     = "Apache-2.0 OR MIT"
 
 [dependencies]
 kachedb-core = { path = "../kachedb-core" }
+ahash        = { workspace = true }
+arc-swap     = { workspace = true }
+parking_lot  = { workspace = true }
 smallvec     = { workspace = true }
 log          = { workspace = true }
 thiserror    = { workspace = true }
-arc-swap     = { workspace = true }
 
 [[bench]]
 name    = "radix_tree"

@@ -225,3 +225,109 @@ fn golden_kvrecover_request_and_all_five_canonical_reply_states() {
     let err = RespError::KvProtocolError("kv_batch_limit_exceeded".to_string());
     assert_eq!(err.to_resp_error_msg(), "ERR kv_batch_limit_exceeded");
 }
+
+#[test]
+fn golden_kvprefetch_kvstatus_kvstats_kvadmin_wire_fixtures() {
+    let d1 = [0x11u8; 32];
+    let d2 = [0x22u8; 32];
+
+    // 1. KVPREFETCH <session_id> <ns> <d1> <d2> -> [queued, already_ram, deduped, missing, rejected]
+    let mut prefetch_req = Vec::new();
+    let prefetch_args: [&[u8]; 5] = [b"KVPREFETCH", b"wkr-001", b"default", &d1, &d2];
+    kachedb_proto_resp::encode_array_header(&mut prefetch_req, prefetch_args.len());
+    for a in prefetch_args {
+        kachedb_proto_resp::encode_bulk_string(&mut prefetch_req, a);
+    }
+    let (res, consumed) = parse_command_frame(&prefetch_req)
+        .expect("wire ok")
+        .expect("complete");
+    assert_eq!(consumed, prefetch_req.len());
+    let cmd = res.expect("valid KVPREFETCH");
+    assert!(cmd.is_kv_unix_only());
+    assert_eq!(
+        cmd,
+        Command::KvPrefetch {
+            session_id: b"wkr-001",
+            namespace: b"default",
+            logical_key_digests: vec![d1, d2],
+        }
+    );
+
+    let prefetch_reply = b"*5\r\n:1\r\n:1\r\n:0\r\n:0\r\n:0\r\n";
+    let (pf_frame, pf_len) = parse_frame(prefetch_reply).unwrap().unwrap();
+    assert_eq!(pf_len, prefetch_reply.len());
+    assert!(matches!(pf_frame, Frame::Array(a) if a.len() == 5));
+
+    // 2. KVSTATUS <ns> <d1> <d2> -> ["NVME", "RAM"]
+    let mut status_req = Vec::new();
+    let status_args: [&[u8]; 4] = [b"KVSTATUS", b"default", &d1, &d2];
+    kachedb_proto_resp::encode_array_header(&mut status_req, status_args.len());
+    for a in status_args {
+        kachedb_proto_resp::encode_bulk_string(&mut status_req, a);
+    }
+    let (res, consumed) = parse_command_frame(&status_req)
+        .expect("wire ok")
+        .expect("complete");
+    assert_eq!(consumed, status_req.len());
+    let status_cmd = res.expect("valid KVSTATUS");
+    assert!(status_cmd.is_kv_unix_only());
+    assert_eq!(
+        status_cmd,
+        Command::KvStatus {
+            namespace: b"default",
+            logical_key_digests: vec![d1, d2],
+        }
+    );
+
+    let status_reply = b"*2\r\n$4\r\nNVME\r\n$3\r\nRAM\r\n";
+    let (st_frame, st_len) = parse_frame(status_reply).unwrap().unwrap();
+    assert_eq!(st_len, status_reply.len());
+    assert!(matches!(st_frame, Frame::Array(a) if a.len() == 2));
+
+    // 3. KVSTATS -> allowed on TCP (!is_kv_unix_only)
+    let stats_req = b"*1\r\n$7\r\nKVSTATS\r\n";
+    let (res, consumed) = parse_command_frame(stats_req)
+        .expect("wire ok")
+        .expect("complete");
+    assert_eq!(consumed, stats_req.len());
+    let stats_cmd = res.expect("valid KVSTATS");
+    assert_eq!(stats_cmd, Command::KvStats);
+    assert!(!stats_cmd.is_kv_unix_only());
+
+    // 4. KVADMIN NVME REOPEN -> Unix-only
+    let reopen_req = b"*3\r\n$7\r\nKVADMIN\r\n$4\r\nNVME\r\n$6\r\nREOPEN\r\n";
+    let (res, consumed) = parse_command_frame(reopen_req)
+        .expect("wire ok")
+        .expect("complete");
+    assert_eq!(consumed, reopen_req.len());
+    let reopen_cmd = res.expect("valid KVADMIN NVME REOPEN");
+    assert_eq!(reopen_cmd, Command::KvAdminNvmeReopen);
+    assert!(reopen_cmd.is_kv_unix_only());
+
+    // Batch limit enforcement (> 256 digests) on KVPREFETCH and KVSTATUS
+    let mut over_status = Vec::new();
+    kachedb_proto_resp::encode_array_header(&mut over_status, 2 + 257);
+    kachedb_proto_resp::encode_bulk_string(&mut over_status, b"KVSTATUS");
+    kachedb_proto_resp::encode_bulk_string(&mut over_status, b"default");
+    for _ in 0..257 {
+        kachedb_proto_resp::encode_bulk_string(&mut over_status, &d1);
+    }
+    let (over_res, _) = parse_command_frame(&over_status).unwrap().unwrap();
+    assert_eq!(
+        over_res.unwrap_err().to_resp_error_msg(),
+        "ERR kv_batch_limit_exceeded"
+    );
+
+    // 5. CLI 64-char ASCII hex digest & inline Unix command parsing (§3.6)
+    let inline_hex =
+        b"KVSTATUS default 1111111111111111111111111111111111111111111111111111111111111111\r\n";
+    let (hex_res, hex_consumed) = parse_command_frame(inline_hex).unwrap().unwrap();
+    assert_eq!(hex_consumed, inline_hex.len());
+    assert_eq!(
+        hex_res.unwrap(),
+        Command::KvStatus {
+            namespace: b"default",
+            logical_key_digests: vec![d1],
+        }
+    );
+}

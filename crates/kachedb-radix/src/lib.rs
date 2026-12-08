@@ -40,10 +40,15 @@
 
 pub mod epoch;
 pub mod error;
+pub mod kv_index;
 pub mod node;
 pub mod tree;
 
 pub use epoch::EpochTree;
 pub use error::RadixError;
+pub use kv_index::{
+    KvEdgeKey, KvRadixIndex, KvRadixNode, KvRadixPrefixMatch, KvRadixWriteGuard,
+    trim_multi_rank_tokens,
+};
 pub use node::{RadixNode, TOKENS_PER_BLOCK, TokenBlock};
 pub use tree::{LookupResult, RadixTree};

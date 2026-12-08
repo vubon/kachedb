@@ -35,8 +35,8 @@ use crate::error::NetError;
 const LISTENER_TOKEN: Token = Token(0);
 const COMPLETIONS_TOKEN: Token = Token(1);
 const MUTATION_WORKERS: usize = 2;
-const MAX_PENDING_MUTATIONS: usize = 8;
 const MAX_UNIX_CONNECTIONS: usize = 1024;
+const MAX_PENDING_MUTATIONS: usize = MAX_UNIX_CONNECTIONS;
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 const EVENTS_CAPACITY: usize = 256;
 const MAX_PENDING_REPLY_BYTES: usize = 16 * 1024 * 1024;
@@ -175,9 +175,30 @@ struct ControlState {
     dead_sessions: HashSet<String>,
     pending: HashMap<Token, PendingMutation>,
     mutations: Sender<Mutation>,
+    admin_ops: Sender<Token>,
+    admin_pending: Option<Token>,
 }
 
 impl ControlState {
+    fn queue_admin_reopen(
+        &mut self,
+        token: Token,
+    ) -> Result<(), crossbeam_channel::TrySendError<Token>> {
+        if self.admin_pending.is_some() {
+            return Err(crossbeam_channel::TrySendError::Full(token));
+        }
+        self.admin_ops.try_send(token)?;
+        self.admin_pending = Some(token);
+        Ok(())
+    }
+
+    fn finish_request(&mut self, token: Token) {
+        if self.admin_pending == Some(token) {
+            self.admin_pending = None;
+        }
+        self.pending.remove(&token);
+    }
+
     fn remove_monitor(&mut self, sid: &str) {
         let monitor = self.monitors.remove(sid);
         #[cfg(not(target_os = "linux"))]
@@ -311,7 +332,25 @@ impl KvUnixControlServer {
 
         let waker = Arc::new(Waker::new(poll.registry(), COMPLETIONS_TOKEN)?);
         let (mutations, requests) = crossbeam_channel::bounded(MAX_PENDING_MUTATIONS);
+        let (admin_ops, admin_requests) = crossbeam_channel::bounded(1);
         let (replies, completions) = crossbeam_channel::unbounded();
+        // A blocking filesystem call in reopen has its own lifetime. The admin thread
+        // owns the orchestrator while it runs, but cannot extend the listener's shutdown.
+        let admin_replies = replies.clone();
+        let admin_waker = Arc::clone(&waker);
+        let admin_orchestrator = Arc::clone(&self.orchestrator);
+        let admin_shutdown = Arc::clone(&shutdown);
+        std::thread::Builder::new()
+            .name("kachedb-kv-admin".into())
+            .spawn(move || {
+                run_admin_reopens(
+                    admin_requests,
+                    admin_replies,
+                    &admin_waker,
+                    &admin_orchestrator,
+                    &admin_shutdown,
+                );
+            })?;
         std::thread::scope(|scope| {
             for _ in 0..MUTATION_WORKERS {
                 let requests = requests.clone();
@@ -327,6 +366,8 @@ impl KvUnixControlServer {
                 dead_sessions: HashSet::new(),
                 pending: HashMap::new(),
                 mutations,
+                admin_ops,
+                admin_pending: None,
             };
             self.run_listener(&mut poll, &mut events, &shutdown, state, completions)
         })
@@ -364,7 +405,7 @@ impl KvUnixControlServer {
             let mut ready = HashSet::new();
             let mut close = HashSet::new();
             for (token, reply) in completions.try_iter() {
-                state.pending.remove(&token);
+                state.finish_request(token);
                 if let Some(conn) = conns.get_mut(&token) {
                     conn.compact_output();
                     if conn.write_buf.len() + reply.len() > MAX_PENDING_REPLY_BYTES {
@@ -669,12 +710,33 @@ impl KvUnixControlServer {
                 }
                 true
             }
+            Command::KvAdminNvmeReopen if self.orchestrator.is_enabled() => {
+                match state.queue_admin_reopen(token) {
+                    Ok(()) => {
+                        state.pending.insert(
+                            token,
+                            PendingMutation {
+                                session_id: String::new(),
+                                peer: peer.creds,
+                                client_op_id: None,
+                            },
+                        );
+                        true
+                    }
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        encode_error(write_buf, &KvError::NvmeReopenInProgress.to_resp_error());
+                        true
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+                }
+            }
             Command::KvAlloc { .. }
             | Command::KvCommit { .. }
             | Command::KvAbort { .. }
             | Command::KvLease { .. }
             | Command::KvHandoff { .. }
             | Command::KvRelease { .. }
+            | Command::KvPrefetch { .. }
                 if self.orchestrator.is_enabled() =>
             {
                 let Some(sid) = sid else {
@@ -766,6 +828,7 @@ fn command_session<'a>(cmd: &Command<'a>) -> Option<&'a str> {
         | Command::KvRelease { session_id, .. }
         | Command::KvRecover { session_id, .. }
         | Command::KvReleaseOp { session_id, .. }
+        | Command::KvPrefetch { session_id, .. }
         | Command::KvGoodbye { session_id } => session_id,
         _ => return None,
     };
@@ -788,6 +851,29 @@ fn run_mutations(
             _ => encode_error(&mut reply, &KvError::InvalidKey.to_resp_error()),
         }
         if replies.send((request.token, reply)).is_err() {
+            break;
+        }
+        let _ = waker.wake();
+    }
+}
+
+fn run_admin_reopens(
+    requests: Receiver<Token>,
+    replies: Sender<MutationReply>,
+    waker: &Waker,
+    orchestrator: &KvCacheOrchestrator,
+    shutdown: &AtomicBool,
+) {
+    for token in requests {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let mut reply = Vec::new();
+        match orchestrator.kv_admin_nvme_reopen() {
+            Ok(_new_gen) => encode_simple_string(&mut reply, "OK"),
+            Err(err) => encode_error(&mut reply, &err.to_resp_error()),
+        }
+        if replies.send((token, reply)).is_err() {
             break;
         }
         let _ = waker.wake();
@@ -979,6 +1065,73 @@ fn dispatch_unix_command(
             };
             match orchestrator.kv_release_op(peer, sid, client_op_id, quiesced) {
                 Ok(n) => encode_integer(write_buf, n as i64),
+                Err(err) => encode_error(write_buf, &err.to_resp_error()),
+            }
+            true
+        }
+        Command::KvPrefetch {
+            session_id,
+            namespace,
+            logical_key_digests,
+        } => {
+            let (Ok(sid), Ok(ns)) = (
+                std::str::from_utf8(session_id),
+                std::str::from_utf8(namespace),
+            ) else {
+                encode_error(write_buf, &KvError::InvalidKey.to_resp_error());
+                return true;
+            };
+            match orchestrator.kv_prefetch(peer, sid, ns, &logical_key_digests) {
+                Ok(pf) => {
+                    encode_array_header(write_buf, 5);
+                    encode_integer(write_buf, pf.queued as i64);
+                    encode_integer(write_buf, pf.already_ram as i64);
+                    encode_integer(write_buf, pf.deduped as i64);
+                    encode_integer(write_buf, pf.missing as i64);
+                    encode_integer(write_buf, pf.rejected as i64);
+                }
+                Err(err) => encode_error(write_buf, &err.to_resp_error()),
+            }
+            true
+        }
+        Command::KvStatus {
+            namespace,
+            logical_key_digests,
+        } => {
+            let Ok(ns) = std::str::from_utf8(namespace) else {
+                encode_error(write_buf, &KvError::InvalidKey.to_resp_error());
+                return true;
+            };
+            match orchestrator.kv_status(ns, &logical_key_digests) {
+                Ok(statuses) => {
+                    encode_array_header(write_buf, statuses.len());
+                    for st in statuses {
+                        encode_bulk_string(write_buf, st.as_str().as_bytes());
+                    }
+                }
+                Err(err) => encode_error(write_buf, &err.to_resp_error()),
+            }
+            true
+        }
+        Command::KvStats => {
+            let text = orchestrator.info_kvcache_section();
+            encode_bulk_string(write_buf, text.as_bytes());
+            true
+        }
+        Command::Info { section } => {
+            if section.is_some_and(|s| s.eq_ignore_ascii_case(b"server")) {
+                let pkg_ver = env!("CARGO_PKG_VERSION");
+                let text = format!("# Server\r\nkachedb_version:{pkg_ver}\r\n");
+                encode_bulk_string(write_buf, text.as_bytes());
+            } else {
+                let text = orchestrator.info_kvcache_section();
+                encode_bulk_string(write_buf, text.as_bytes());
+            }
+            true
+        }
+        Command::KvAdminNvmeReopen => {
+            match orchestrator.kv_admin_nvme_reopen() {
+                Ok(_new_gen) => encode_simple_string(write_buf, "OK"),
                 Err(err) => encode_error(write_buf, &err.to_resp_error()),
             }
             true
@@ -1417,10 +1570,38 @@ mod tests {
     use kachedb_core::SlabPool;
     use kachedb_hash::ShardedSwissTable;
     use kachedb_kv::KvOrchestratorConfig;
+    use kachedb_nvme::{NvmeConfig, NvmeStore};
     use kachedb_proto_resp::{Frame, parse_command, parse_frame};
     use kachedb_shm::{KvShmArenaConfig, KvShmArenaManager};
 
     use crate::connection::{ClientState, Connection, DEFAULT_VECTORS};
+
+    #[test]
+    fn admin_reopen_rejects_overlap_even_after_worker_dequeues_request() {
+        let (mutations, _mutation_rx) = crossbeam_channel::bounded(1);
+        let (admin_ops, admin_rx) = crossbeam_channel::bounded(1);
+        let mut state = ControlState {
+            monitors: HashMap::new(),
+            dead_sessions: HashSet::new(),
+            pending: HashMap::new(),
+            mutations,
+            admin_ops,
+            admin_pending: None,
+        };
+        let (first, second) = (Token(2), Token(3));
+        state.queue_admin_reopen(first).unwrap();
+        assert_eq!(admin_rx.try_recv().unwrap(), first);
+        assert!(matches!(
+            state.queue_admin_reopen(second),
+            Err(crossbeam_channel::TrySendError::Full(_))
+        ));
+        assert!(admin_rx.is_empty());
+        state.finish_request(second);
+        assert!(state.queue_admin_reopen(second).is_err());
+        state.finish_request(first);
+        state.queue_admin_reopen(second).unwrap();
+        assert_eq!(admin_rx.try_recv().unwrap(), second);
+    }
 
     static SOCK_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -1510,8 +1691,8 @@ mod tests {
             b"*4\r\n$9\r\nKVRELEASE\r\n$2\r\nw1\r\n$7\r\ndefault\r\n$1\r\n1\r\n",
             b"*3\r\n$9\r\nKVRECOVER\r\n$2\r\nw1\r\n$1\r\n1\r\n",
             b"*4\r\n$12\r\nKVRELEASE_OP\r\n$2\r\nw1\r\n$1\r\n1\r\n$1\r\n1\r\n",
-            b"*2\r\n$10\r\nKVPREFETCH\r\n$7\r\ndefault\r\n",
-            b"*2\r\n$8\r\nKVSTATUS\r\n$7\r\ndefault\r\n",
+            b"*4\r\n$10\r\nKVPREFETCH\r\n$2\r\nw1\r\n$7\r\ndefault\r\n$32\r\n0123456789abcdef0123456789abcdef\r\n",
+            b"*3\r\n$8\r\nKVSTATUS\r\n$7\r\ndefault\r\n$32\r\n0123456789abcdef0123456789abcdef\r\n",
             b"*3\r\n$7\r\nKVADMIN\r\n$4\r\nNVME\r\n$6\r\nREOPEN\r\n",
         ];
 
@@ -1544,6 +1725,8 @@ mod tests {
             b"*2\r\n$7\r\nKVALLOC\r\n$3\r\nfoo\r\n",
             b"*1\r\n$7\r\nKVHELLO\r\n",
             b"*3\r\n$8\r\nKVCOMMIT\r\n$2\r\nw1\r\n$3\r\nbad\r\n",
+            b"*2\r\n$10\r\nKVPREFETCH\r\n$7\r\ndefault\r\n",
+            b"*2\r\n$8\r\nKVSTATUS\r\n$7\r\ndefault\r\n",
         ];
         for wire in extra_tcp_forbidden {
             let mut conn = Connection::new();
@@ -1577,6 +1760,30 @@ mod tests {
         .unwrap();
         let out_str = String::from_utf8_lossy(&out);
         assert!(out_str.contains("kachedb_version:"));
+        assert!(!out_str.contains("# KVCache"));
+
+        // Verify `KVSTATS` and `INFO kvcache` succeed over TCP (`C-03`, `C-08`).
+        for tcp_ok in [
+            b"*1\r\n$7\r\nKVSTATS\r\n".as_slice(),
+            b"*2\r\n$4\r\nINFO\r\n$7\r\nkvcache\r\n".as_slice(),
+        ] {
+            let (ok_cmd, _) = parse_command(tcp_ok).unwrap().unwrap();
+            let mut ok_out = Vec::new();
+            Connection::execute_command_full(
+                ok_cmd,
+                &mut ok_out,
+                &table,
+                &mut pool,
+                0,
+                &DEFAULT_VECTORS,
+                None,
+                Some(&mut cs),
+            )
+            .unwrap();
+            let ok_str = String::from_utf8_lossy(&ok_out);
+            assert!(ok_str.contains("# KVCache\r\n"));
+            assert!(ok_str.contains("kv_proto_version:1\r\n"));
+        }
     }
 
     #[test]
@@ -1662,6 +1869,84 @@ mod tests {
         assert_eq!(send_and_recv_frame(&mut first, ping), b"+PONG\r\n");
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn kv_unix_shutdown_does_not_wait_for_blocked_reopen() {
+        let dir = ShortTempDir::new("reopen");
+        let shm_dir = dir.0.join("shm");
+        std::fs::create_dir(&shm_dir).unwrap();
+        let mgr = Arc::new(
+            KvShmArenaManager::create(KvShmArenaConfig {
+                instance_id: "stop-reopen".into(),
+                shm_dir,
+                ram_max_mb: 1,
+                class_weights: [100, 0, 0],
+                high_watermark: 80,
+                low_watermark: 65,
+                promotion_reserve_pct: 10,
+                nvme_active: false,
+            })
+            .unwrap(),
+        );
+        let (entered, entered_rx) = crossbeam_channel::bounded(1);
+        let (resume, resume_rx) = crossbeam_channel::bounded(1);
+        let store = Arc::new(NvmeStore::open_with_capacity_probe(
+            NvmeConfig {
+                nvme_dir: dir.0.join("nvme"),
+                max_disk_bytes: 8 * 1024 * 1024,
+                class_weights: [100, 0, 0],
+                direct_io: false,
+                reopen_hook: Some(Arc::new(move |_| {
+                    entered.send(()).map_err(|err| err.to_string())?;
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|err| err.to_string())
+                })),
+                ..NvmeConfig::default()
+            },
+            mgr.boot_epoch_id(),
+            |_| Ok(0),
+        ));
+        let orch = Arc::new(KvCacheOrchestrator::new_with_nvme(
+            mgr,
+            Some(Arc::clone(&store)),
+            KvOrchestratorConfig::default(),
+        ));
+        let path = dir.0.join("kv.sock");
+        let server = KvUnixControlServer::bind(&path, Arc::clone(&orch)).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let listener_shutdown = Arc::clone(&shutdown);
+        let listener = std::thread::spawn(move || server.run(listener_shutdown).unwrap());
+        let mut stream = StdUnixStream::connect(&path).unwrap();
+        stream
+            .write_all(b"*3\r\n$7\r\nKVADMIN\r\n$4\r\nNVME\r\n$6\r\nREOPEN\r\n")
+            .unwrap();
+        let entered_result = entered_rx.recv_timeout(Duration::from_secs(2));
+
+        let (done, done_rx) = crossbeam_channel::bounded(1);
+        let stopper = std::thread::spawn(move || {
+            shutdown.store(true, Ordering::Release);
+            orch.begin_shutdown();
+            listener.join().unwrap();
+            orch.shutdown(Duration::from_millis(30));
+            done.send(()).unwrap();
+        });
+        let stopped = done_rx.recv_timeout(Duration::from_secs(2));
+        let was_stalled = store.backend_state().read().reopen_in_progress;
+        let _ = resume.send(());
+        stopper.join().unwrap();
+        entered_result.expect("reopen must reach the blocking hook through the Unix socket");
+        stopped.expect("shutdown must finish while reopen is still blocked");
+        assert!(was_stalled);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while store.backend_state().read().reopen_in_progress && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state = store.backend_state().read();
+        assert!(!state.reopen_in_progress && state.active_epoch.is_none());
+        assert_eq!(state.nvme_reserved_disk_bytes, 0);
     }
 
     #[test]

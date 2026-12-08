@@ -33,3 +33,4 @@ harness = false
 
 [dev-dependencies]
 criterion = { workspace = true }
+kachedb-nvme = { path = "../kachedb-nvme" }

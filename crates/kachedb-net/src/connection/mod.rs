@@ -84,6 +84,7 @@ impl ClientState {
 }
 
 static REQUIREPASS: RwLock<Option<Vec<u8>>> = RwLock::new(None);
+static KV_ORCHESTRATOR: RwLock<Option<Arc<kachedb_kv::KvCacheOrchestrator>>> = RwLock::new(None);
 
 /// Sets the server-wide authentication password.
 pub fn set_requirepass(password: Option<String>) {
@@ -94,6 +95,30 @@ pub fn set_requirepass(password: Option<String>) {
 /// Returns the server-wide authentication password if configured.
 pub fn get_requirepass() -> Option<Vec<u8>> {
     REQUIREPASS.read().unwrap().clone()
+}
+
+/// Registers or clears the process-wide [`kachedb_kv::KvCacheOrchestrator`] for read-only
+/// TCP/Unix `KVSTATS` and `INFO kvcache` observability (`C-08`, §3.8).
+pub fn set_kv_orchestrator(orchestrator: Option<Arc<kachedb_kv::KvCacheOrchestrator>>) {
+    match KV_ORCHESTRATOR.write() {
+        Ok(mut guard) => *guard = orchestrator,
+        Err(poisoned) => *poisoned.into_inner() = orchestrator,
+    }
+}
+
+/// Returns the registered [`kachedb_kv::KvCacheOrchestrator`], if any.
+pub fn get_kv_orchestrator() -> Option<Arc<kachedb_kv::KvCacheOrchestrator>> {
+    match KV_ORCHESTRATOR.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+pub(crate) fn format_kvcache_info_section() -> String {
+    match get_kv_orchestrator() {
+        Some(orch) => orch.info_kvcache_section(),
+        None => kachedb_kv::KvCacheMetricsSnapshot::default().format_info_section(),
+    }
 }
 
 /// Connection state machine managing the read buffer, parsing incoming commands,
@@ -382,6 +407,7 @@ impl Connection {
             | Command::Hello { .. }
             | Command::Client { .. }
             | Command::Info { .. }
+            | Command::KvStats
             | Command::CommandDoc
             | Command::DBSize
             | Command::Type { .. }
@@ -475,6 +501,9 @@ impl Connection {
             | Command::KvRecover { .. }
             | Command::KvReleaseOp { .. }
             | Command::KvGoodbye { .. }
+            | Command::KvPrefetch { .. }
+            | Command::KvStatus { .. }
+            | Command::KvAdminNvmeReopen
             | Command::KvReservedVerb { .. } => {
                 encode_error(write_buf, "ERR kv_tcp_forbidden");
                 Ok(true)

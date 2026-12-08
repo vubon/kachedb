@@ -121,6 +121,24 @@ pub struct KvControlConfig {
     pub kv_max_active_leases: usize,
     /// Default slot lease TTL in milliseconds (default: `30000`, min `100`).
     pub kv_lease_ttl_ms: u64,
+    /// Opt-in Tier-3 NVMe warm block store activation (default: `false`).
+    pub kv_nvme_enabled: bool,
+    /// Directory for Tier-3 NVMe segment files (default: `/var/lib/kachedb/kv-nvme`).
+    pub kv_nvme_dir: PathBuf,
+    /// Aggregate on-disk ceiling across active + draining + reopening epochs in GiB (default: `64`).
+    pub kv_nvme_max_gb: u64,
+    /// Optional MiB override for `kv-nvme-max-mb` in small test/dev environments (`None` uses `kv_nvme_max_gb`).
+    pub kv_nvme_max_mb_override: Option<u64>,
+    /// Dedicated async NVMe I/O worker threads (default: `2`).
+    pub kv_nvme_io_threads: usize,
+    /// Enable `O_DIRECT` (Linux) / `F_NOCACHE` (macOS) with logged fallback (default: `true`).
+    pub kv_nvme_direct_io: bool,
+    /// Consecutive device I/O errors before tripping to `runtime_degraded` (default: `16`).
+    pub kv_nvme_error_threshold: u32,
+    /// Maximum queued spill + promotion operations (default: `1024`).
+    pub kv_spill_queue_depth: usize,
+    /// Maximum concurrent in-flight spill + promotion bytes in MiB (default: `256`).
+    pub kv_nvme_max_inflight_mb: usize,
 }
 
 impl Default for KvControlConfig {
@@ -139,12 +157,39 @@ impl Default for KvControlConfig {
             kv_max_sessions: 256,
             kv_max_active_leases: 65_536,
             kv_lease_ttl_ms: 30_000,
+            kv_nvme_enabled: false,
+            kv_nvme_dir: PathBuf::from("/var/lib/kachedb/kv-nvme"),
+            kv_nvme_max_gb: 64,
+            kv_nvme_max_mb_override: None,
+            kv_nvme_io_threads: 2,
+            kv_nvme_direct_io: true,
+            kv_nvme_error_threshold: 16,
+            kv_spill_queue_depth: 1024,
+            kv_nvme_max_inflight_mb: 256,
         }
     }
 }
 
 impl KvControlConfig {
-    /// Validates all `KvControlConfig` invariants (`BR1.1`).
+    /// Returns the effective aggregate NVMe disk byte cap (`kv_nvme_max_mb_override` or `kv_nvme_max_gb * GiB`).
+    pub fn effective_nvme_max_bytes(&self) -> Result<u64, String> {
+        if let Some(mb) = self.kv_nvme_max_mb_override {
+            if mb == 0 {
+                return Err("kv-nvme-max-mb must be >= 1".to_string());
+            }
+            mb.checked_mul(1024 * 1024)
+                .ok_or_else(|| "kv-nvme-max-mb byte overflow".to_string())
+        } else {
+            if self.kv_nvme_max_gb == 0 {
+                return Err("kv-nvme-max-gb must be >= 1".to_string());
+            }
+            self.kv_nvme_max_gb
+                .checked_mul(1024 * 1024 * 1024)
+                .ok_or_else(|| "kv-nvme-max-gb byte overflow".to_string())
+        }
+    }
+
+    /// Validates all `KvControlConfig` invariants (`BR1.1`, §3.5).
     pub fn validate(&self) -> Result<(), String> {
         if self.instance_id.is_empty()
             || self.instance_id.len() > 128
@@ -203,6 +248,24 @@ impl KvControlConfig {
                 "invalid kv-lease-ttl-ms {}: must be >= 100",
                 self.kv_lease_ttl_ms
             ));
+        }
+
+        let _ = self.effective_nvme_max_bytes()?;
+
+        if self.kv_nvme_dir.as_os_str().is_empty() {
+            return Err("kv-nvme-dir must not be empty".to_string());
+        }
+        if self.kv_nvme_io_threads == 0 {
+            return Err("kv-nvme-io-threads must be >= 1".to_string());
+        }
+        if self.kv_nvme_error_threshold == 0 {
+            return Err("kv-nvme-error-threshold must be >= 1".to_string());
+        }
+        if self.kv_spill_queue_depth == 0 {
+            return Err("kv-spill-queue-depth must be >= 1".to_string());
+        }
+        if self.kv_nvme_max_inflight_mb == 0 {
+            return Err("kv-nvme-max-inflight-mb must be >= 1".to_string());
         }
 
         Ok(())
@@ -547,6 +610,50 @@ impl ServerConfig {
                         .parse::<u64>()
                         .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
                 }
+                "kv-nvme-enabled" | "kv_nvme_enabled" => {
+                    self.kv.kv_nvme_enabled = parse_bool_directive(&value, &key, line_num + 1)?;
+                }
+                "kv-nvme-dir" | "kv_nvme_dir" => {
+                    if value.is_empty() {
+                        return Err(format!("Invalid {key} '' on line {}", line_num + 1));
+                    }
+                    self.kv.kv_nvme_dir = PathBuf::from(&value);
+                }
+                "kv-nvme-max-gb" | "kv_nvme_max_gb" => {
+                    self.kv.kv_nvme_max_gb = value
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                    self.kv.kv_nvme_max_mb_override = None;
+                }
+                "kv-nvme-max-mb" | "kv_nvme_max_mb" => {
+                    let mb = value
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                    self.kv.kv_nvme_max_mb_override = Some(mb);
+                }
+                "kv-nvme-io-threads" | "kv_nvme_io_threads" => {
+                    self.kv.kv_nvme_io_threads = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-nvme-direct-io" | "kv_nvme_direct_io" => {
+                    self.kv.kv_nvme_direct_io = parse_bool_directive(&value, &key, line_num + 1)?;
+                }
+                "kv-nvme-error-threshold" | "kv_nvme_error_threshold" => {
+                    self.kv.kv_nvme_error_threshold = value
+                        .parse::<u32>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-spill-queue-depth" | "kv_spill_queue_depth" => {
+                    self.kv.kv_spill_queue_depth = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
+                "kv-nvme-max-inflight-mb" | "kv_nvme_max_inflight_mb" => {
+                    self.kv.kv_nvme_max_inflight_mb = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
                 other => {
                     log::warn!(
                         "Unknown config directive '{other}' on line {}",
@@ -717,6 +824,72 @@ impl ServerConfig {
                         .map_err(|_| format!("invalid --kv-lease-ttl-ms '{}'", args[i + 1]))?;
                     i += 2;
                 }
+                "--kv-nvme-enabled" => {
+                    if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                        config.kv.kv_nvme_enabled =
+                            parse_bool_cli(&args[i + 1], "--kv-nvme-enabled")?;
+                        i += 2;
+                    } else {
+                        config.kv.kv_nvme_enabled = true;
+                        i += 1;
+                    }
+                }
+                "--no-kv-nvme" => {
+                    config.kv.kv_nvme_enabled = false;
+                    i += 1;
+                }
+                "--kv-nvme-dir" if i + 1 < args.len() => {
+                    config.kv.kv_nvme_dir = PathBuf::from(&args[i + 1]);
+                    i += 2;
+                }
+                "--kv-nvme-max-gb" if i + 1 < args.len() => {
+                    config.kv.kv_nvme_max_gb = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-nvme-max-gb '{}'", args[i + 1]))?;
+                    config.kv.kv_nvme_max_mb_override = None;
+                    i += 2;
+                }
+                "--kv-nvme-max-mb" if i + 1 < args.len() => {
+                    let mb: u64 = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-nvme-max-mb '{}'", args[i + 1]))?;
+                    config.kv.kv_nvme_max_mb_override = Some(mb);
+                    i += 2;
+                }
+                "--kv-nvme-io-threads" if i + 1 < args.len() => {
+                    config.kv.kv_nvme_io_threads = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-nvme-io-threads '{}'", args[i + 1]))?;
+                    i += 2;
+                }
+                "--kv-nvme-direct-io" => {
+                    if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                        config.kv.kv_nvme_direct_io =
+                            parse_bool_cli(&args[i + 1], "--kv-nvme-direct-io")?;
+                        i += 2;
+                    } else {
+                        config.kv.kv_nvme_direct_io = true;
+                        i += 1;
+                    }
+                }
+                "--kv-nvme-error-threshold" if i + 1 < args.len() => {
+                    config.kv.kv_nvme_error_threshold = args[i + 1].parse().map_err(|_| {
+                        format!("invalid --kv-nvme-error-threshold '{}'", args[i + 1])
+                    })?;
+                    i += 2;
+                }
+                "--kv-spill-queue-depth" if i + 1 < args.len() => {
+                    config.kv.kv_spill_queue_depth = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-spill-queue-depth '{}'", args[i + 1]))?;
+                    i += 2;
+                }
+                "--kv-nvme-max-inflight-mb" if i + 1 < args.len() => {
+                    config.kv.kv_nvme_max_inflight_mb = args[i + 1].parse().map_err(|_| {
+                        format!("invalid --kv-nvme-max-inflight-mb '{}'", args[i + 1])
+                    })?;
+                    i += 2;
+                }
                 "--aof-repair" => {
                     config.aof_repair = true;
                     i += 1;
@@ -794,8 +967,8 @@ impl ServerConfig {
                 "--help" | "-h" => {
                     return Ok(None);
                 }
-                _ => {
-                    i += 1;
+                other => {
+                    return Err(format!("unknown or missing-value CLI argument '{other}'"));
                 }
             }
         }
@@ -843,7 +1016,7 @@ fn print_help() {
      -b, --bind <ADDR>             Bind address (default: 127.0.0.1:6379)
      -p, --port <PORT>             TCP listening port (default: 6379)
      -w, --workers <N>             Number of worker threads (default: CPU core count)
-         --pool-mb <MB>            Slab memory pool capacity per core in MB (default: 4)
+         --pool-mb <MB>            Slab memory pool capacity per core in MB (default: 64)
          --maxclients <N>          Maximum simultaneous client connections (default: 10000)
          --no-shm                  Disable POSIX shared memory (/dev/shm) IPC
          --aof                     Enable Append-Only File (AOF) persistence
@@ -865,14 +1038,24 @@ fn print_help() {
          --kv-unix-socket <PATH>   AF_UNIX control socket path for KV-cache commands
          --kv-shm-dir <DIR>        Directory for KV-cache POSIX shared-memory arenas
          --kv-ram-max-mb <MB>      Total Tier-2 RAM arena budget in MB (default: 4096)
-         --kv-ram-class-weights <W>  Class weights "64k,256k,2m" (default: 10,30,60)
+         --kv-ram-class-weights <W>  Class weights "64KB:15,256KB:35,2MB:50"
          --kv-ram-high-watermark <P> RAM high watermark percentage (default: 80)
          --kv-ram-low-watermark <P>  RAM low watermark percentage (default: 65)
          --kv-ram-promotion-reserve-pct <P> Promotion reserve percentage (default: 10)
-         --kv-metadata-max-mb <MB> Maximum KV manifest metadata budget in MB (default: 512)
+         --kv-metadata-max-mb <MB> Maximum KV manifest metadata budget in MB (default: 256)
          --kv-max-sessions <N>     Maximum concurrent KV worker sessions (default: 256)
          --kv-max-active-leases <N> Maximum concurrent KV read/write leases (default: 65536)
          --kv-lease-ttl-ms <MS>    KV lease TTL in milliseconds (default: 30000)
+         --kv-nvme-enabled         Enable Tier-3 NVMe warm block store (default: disabled)
+         --no-kv-nvme              Disable Tier-3 NVMe warm block store
+         --kv-nvme-dir <DIR>       Directory for Tier-3 NVMe segment files
+         --kv-nvme-max-gb <GB>     Aggregate Tier-3 NVMe disk ceiling in GiB (default: 64)
+         --kv-nvme-max-mb <MB>     Override aggregate Tier-3 NVMe disk ceiling in MiB
+         --kv-nvme-io-threads <N>  Dedicated async NVMe I/O worker threads (default: 2)
+         --kv-nvme-direct-io <B>   Enable O_DIRECT / F_NOCACHE with fallback (default: yes)
+         --kv-nvme-error-threshold <N> Consecutive device errors before degrade (default: 16)
+         --kv-spill-queue-depth <N> Max queued spill + promotion ops (default: 1024)
+         --kv-nvme-max-inflight-mb <MB> Max concurrent in-flight NVMe bytes in MiB (default: 256)
      -h, --help                    Print this help information
 "#
     );
@@ -994,6 +1177,17 @@ snapshot-encryption-key-file /tmp/kachedb.key
         assert_eq!(cfg.kv.kv_max_sessions, 256);
         assert_eq!(cfg.kv.kv_max_active_leases, 65_536);
         assert_eq!(cfg.kv.kv_lease_ttl_ms, 30_000);
+        assert!(!cfg.kv.kv_nvme_enabled);
+        assert_eq!(
+            cfg.kv.kv_nvme_dir,
+            PathBuf::from("/var/lib/kachedb/kv-nvme")
+        );
+        assert_eq!(cfg.kv.kv_nvme_max_gb, 64);
+        assert_eq!(cfg.kv.kv_nvme_io_threads, 2);
+        assert!(cfg.kv.kv_nvme_direct_io);
+        assert_eq!(cfg.kv.kv_nvme_error_threshold, 16);
+        assert_eq!(cfg.kv.kv_spill_queue_depth, 1024);
+        assert_eq!(cfg.kv.kv_nvme_max_inflight_mb, 256);
         assert!(cfg.kv.validate().is_ok());
 
         let conf = r#"
@@ -1010,6 +1204,14 @@ kv-metadata-max-mb 128
 kv-max-sessions 64
 kv-max-active-leases 4096
 kv-lease-ttl-ms 15000
+kv-nvme-enabled yes
+kv-nvme-dir /tmp/kdb_nvme
+kv-nvme-max-gb 128
+kv-nvme-io-threads 4
+kv-nvme-direct-io no
+kv-nvme-error-threshold 8
+kv-spill-queue-depth 512
+kv-nvme-max-inflight-mb 128
 "#;
         let mut parsed = ServerConfig::default();
         parsed.load_str(conf).unwrap();
@@ -1029,6 +1231,14 @@ kv-lease-ttl-ms 15000
         assert_eq!(parsed.kv.kv_max_sessions, 64);
         assert_eq!(parsed.kv.kv_max_active_leases, 4096);
         assert_eq!(parsed.kv.kv_lease_ttl_ms, 15_000);
+        assert!(parsed.kv.kv_nvme_enabled);
+        assert_eq!(parsed.kv.kv_nvme_dir, PathBuf::from("/tmp/kdb_nvme"));
+        assert_eq!(parsed.kv.kv_nvme_max_gb, 128);
+        assert_eq!(parsed.kv.kv_nvme_io_threads, 4);
+        assert!(!parsed.kv.kv_nvme_direct_io);
+        assert_eq!(parsed.kv.kv_nvme_error_threshold, 8);
+        assert_eq!(parsed.kv.kv_spill_queue_depth, 512);
+        assert_eq!(parsed.kv.kv_nvme_max_inflight_mb, 128);
     }
 
     #[test]

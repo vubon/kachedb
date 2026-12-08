@@ -251,7 +251,22 @@ pub enum Command<'a> {
     },
     /// `KVGOODBYE <session_id>` retires an idle session.
     KvGoodbye { session_id: &'a [u8] },
-    /// Unix-only Tier-3/admin KV verbs (`KVPREFETCH`, `KVSTATUS`, `KVADMIN`) recognized for TCP isolation (`BR1.3`).
+    /// `KVPREFETCH <session_id> <ns> <logical_key_digest...>`
+    KvPrefetch {
+        session_id: &'a [u8],
+        namespace: &'a [u8],
+        logical_key_digests: Vec<[u8; 32]>,
+    },
+    /// `KVSTATUS <ns> <logical_key_digest...>`
+    KvStatus {
+        namespace: &'a [u8],
+        logical_key_digests: Vec<[u8; 32]>,
+    },
+    /// `KVSTATS` (read-only `# KVCache` observability allowed over both Unix and TCP).
+    KvStats,
+    /// `KVADMIN NVME REOPEN` (serialized Tier 3 reopen over OS-authenticated Unix socket).
+    KvAdminNvmeReopen,
+    /// Inline Unix-only KV verb fallback recognized for TCP isolation (`BR1.3`).
     KvReservedVerb { verb: &'a [u8] },
     /// `FLUSHDB`
     FlushDb,
@@ -300,6 +315,8 @@ pub(super) fn decode_inline(line: &[u8], consumed: usize) -> ParsedCommandFrame<
         Ok(Some((Ok(Command::FlushDb), consumed)))
     } else if line.eq_ignore_ascii_case(b"FLUSHALL") {
         Ok(Some((Ok(Command::FlushAll), consumed)))
+    } else if line.eq_ignore_ascii_case(b"KVSTATS") {
+        Ok(Some((Ok(Command::KvStats), consumed)))
     } else {
         let mut parts = line
             .split(|&b| b == b' ' || b == b'\t')
@@ -359,11 +376,30 @@ pub(super) fn decode_inline(line: &[u8], consumed: usize) -> ParsedCommandFrame<
                     decode_bgrewriteaof(parts.next().is_some()),
                     consumed,
                 )))
+            } else if cmd_name.eq_ignore_ascii_case(b"KVSTATS") {
+                if parts.next().is_none() {
+                    Ok(Some((Ok(Command::KvStats), consumed)))
+                } else {
+                    Ok(Some((
+                        Err(RespError::WrongArgumentCount {
+                            command: "KVSTATS".into(),
+                        }),
+                        consumed,
+                    )))
+                }
             } else if is_kv_unix_only_verb(cmd_name) {
-                Ok(Some((
-                    Ok(Command::KvReservedVerb { verb: cmd_name }),
-                    consumed,
-                )))
+                let mut raw_args: SmallVec<[&[u8]; 16]> = SmallVec::new();
+                raw_args.push(cmd_name);
+                for p in parts {
+                    raw_args.push(p);
+                }
+                match parse_kv_command_raw(&raw_args) {
+                    Some(res) => Ok(Some((res, consumed))),
+                    None => Ok(Some((
+                        Ok(Command::KvReservedVerb { verb: cmd_name }),
+                        consumed,
+                    ))),
+                }
             } else {
                 Ok(Some((Ok(Command::Unknown { name: cmd_name }), consumed)))
             }
@@ -465,13 +501,34 @@ fn parse_kv_flag(raw: &[u8]) -> Result<bool, RespError> {
     }
 }
 
-fn parse_kv_digest32(raw: &[u8]) -> Result<[u8; 32], RespError> {
-    if raw.len() != 32 {
-        return Err(RespError::KvProtocolError("kv_invalid_key".into()));
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(raw);
-    Ok(out)
+}
+
+/// Parses a 32-byte binary digest OR a 64-character ASCII hex digest (`§3.6`).
+fn parse_kv_digest32(raw: &[u8]) -> Result<[u8; 32], RespError> {
+    if raw.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(raw);
+        return Ok(out);
+    }
+    if raw.len() == 64 {
+        let mut out = [0u8; 32];
+        for (i, pair) in raw.chunks_exact(2).enumerate() {
+            let (Some(hi), Some(lo)) = (decode_hex_nibble(pair[0]), decode_hex_nibble(pair[1]))
+            else {
+                return Err(RespError::KvProtocolError("kv_invalid_key".into()));
+            };
+            out[i] = (hi << 4) | lo;
+        }
+        return Ok(out);
+    }
+    Err(RespError::KvProtocolError("kv_invalid_key".into()))
 }
 
 fn parse_kv_command_raw<'a>(args: &[&'a [u8]]) -> Option<Result<Command<'a>, RespError>> {
@@ -702,11 +759,68 @@ fn parse_kv_command_raw<'a>(args: &[&'a [u8]]) -> Option<Result<Command<'a>, Res
             })
         });
     }
-    if cmd_name.eq_ignore_ascii_case(b"KVPREFETCH")
-        || cmd_name.eq_ignore_ascii_case(b"KVSTATUS")
-        || cmd_name.eq_ignore_ascii_case(b"KVADMIN")
-    {
-        return Some(Ok(Command::KvReservedVerb { verb: cmd_name }));
+    if cmd_name.eq_ignore_ascii_case(b"KVPREFETCH") {
+        return Some((|| {
+            if args.len() < 4 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVPREFETCH".into(),
+                });
+            }
+            let count = args.len() - 3;
+            if count > MAX_KV_BATCH_ITEMS {
+                return Err(RespError::KvProtocolError("kv_batch_limit_exceeded".into()));
+            }
+            let mut logical_key_digests = Vec::with_capacity(count);
+            for &raw in &args[3..] {
+                logical_key_digests.push(parse_kv_digest32(raw)?);
+            }
+            Ok(Command::KvPrefetch {
+                session_id: args[1],
+                namespace: args[2],
+                logical_key_digests,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVSTATUS") {
+        return Some((|| {
+            if args.len() < 3 {
+                return Err(RespError::WrongArgumentCount {
+                    command: "KVSTATUS".into(),
+                });
+            }
+            let count = args.len() - 2;
+            if count > MAX_KV_BATCH_ITEMS {
+                return Err(RespError::KvProtocolError("kv_batch_limit_exceeded".into()));
+            }
+            let mut logical_key_digests = Vec::with_capacity(count);
+            for &raw in &args[2..] {
+                logical_key_digests.push(parse_kv_digest32(raw)?);
+            }
+            Ok(Command::KvStatus {
+                namespace: args[1],
+                logical_key_digests,
+            })
+        })());
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVSTATS") {
+        return Some(if args.len() == 1 {
+            Ok(Command::KvStats)
+        } else {
+            Err(RespError::WrongArgumentCount {
+                command: "KVSTATS".into(),
+            })
+        });
+    }
+    if cmd_name.eq_ignore_ascii_case(b"KVADMIN") {
+        return Some(if args.len() != 3 {
+            Err(RespError::WrongArgumentCount {
+                command: "KVADMIN".into(),
+            })
+        } else if args[1].eq_ignore_ascii_case(b"NVME") && args[2].eq_ignore_ascii_case(b"REOPEN") {
+            Ok(Command::KvAdminNvmeReopen)
+        } else {
+            Err(RespError::SyntaxError)
+        });
     }
     None
 }
@@ -1441,6 +1555,9 @@ impl<'a> Command<'a> {
                 | Command::KvRecover { .. }
                 | Command::KvReleaseOp { .. }
                 | Command::KvGoodbye { .. }
+                | Command::KvPrefetch { .. }
+                | Command::KvStatus { .. }
+                | Command::KvAdminNvmeReopen
                 | Command::KvReservedVerb { .. }
         )
     }
@@ -2287,6 +2404,8 @@ impl<'a> Command<'a> {
                     }
                     if all_bytes && let Some(kv_res) = parse_kv_command_raw(&raw_args) {
                         kv_res
+                    } else if !all_bytes && is_kv_unix_only_verb(cmd_name) {
+                        Err(RespError::InvalidTypeMarker { marker: b'?' })
                     } else {
                         Ok(Command::Unknown { name: cmd_name })
                     }
@@ -2299,6 +2418,7 @@ impl<'a> Command<'a> {
             Frame::SimpleString(s) if s.eq_ignore_ascii_case(b"DBSIZE") => Ok(Command::DBSize),
             Frame::SimpleString(s) if s.eq_ignore_ascii_case(b"FLUSHDB") => Ok(Command::FlushDb),
             Frame::SimpleString(s) if s.eq_ignore_ascii_case(b"FLUSHALL") => Ok(Command::FlushAll),
+            Frame::SimpleString(s) if s.eq_ignore_ascii_case(b"KVSTATS") => Ok(Command::KvStats),
             _ => Err(RespError::InvalidTypeMarker { marker: b'?' }),
         }
     }

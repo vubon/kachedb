@@ -380,6 +380,7 @@ struct SharedRuntime {
 /// Volatile Tier 3 NVMe warm block store (`C-04`, Milestone 1).
 pub struct NvmeStore {
     shared: Arc<SharedRuntime>,
+    drain_started: AtomicBool,
     job_tx: Mutex<Option<Sender<WorkerJob>>>,
     io_workers: Mutex<Vec<JoinHandle<()>>>,
     reaper_handle: Mutex<Option<JoinHandle<()>>>,
@@ -445,6 +446,7 @@ impl NvmeStore {
                 drop(shared.reaper_tx.lock().take());
                 return Self {
                     shared,
+                    drain_started: AtomicBool::new(false),
                     job_tx: Mutex::new(None),
                     io_workers: Mutex::new(Vec::new()),
                     reaper_handle: Mutex::new(None),
@@ -488,6 +490,7 @@ impl NvmeStore {
             let _ = reaper_handle.join();
             return Self {
                 shared,
+                drain_started: AtomicBool::new(false),
                 job_tx: Mutex::new(None),
                 io_workers: Mutex::new(Vec::new()),
                 reaper_handle: Mutex::new(None),
@@ -504,6 +507,7 @@ impl NvmeStore {
 
         Self {
             shared,
+            drain_started: AtomicBool::new(false),
             job_tx: Mutex::new(Some(job_tx)),
             io_workers: Mutex::new(workers),
             reaper_handle: Mutex::new(Some(reaper_handle)),
@@ -988,6 +992,9 @@ impl NvmeStore {
         {
             return Err(NvmeReopenError::Io(msg));
         }
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            return Err(NvmeReopenError::Shutdown);
+        }
 
         let reaper_tx = self
             .shared
@@ -1124,18 +1131,35 @@ impl NvmeStore {
         }
     }
 
-    /// Gracefully stops new submissions, drains in-flight I/O tickets up to `timeout` without
-    /// hanging indefinitely if a worker stalls, and unlinks volatile Tier 3 segment files via
-    /// `epoch_reaper` (`C-04`, §3.3).
+    /// Stops new work and retires the active epoch without waiting for I/O.
+    pub fn stop_admission(&self) {
+        // Reopen checks the shutdown flag under the same state lock before publishing.
+        let old_active = {
+            let mut st = self.shared.backend_state.write();
+            self.shared.shutting_down.store(true, Ordering::Release);
+            let old = st.active_epoch.take();
+            if let Some(ref epoch) = old {
+                st.draining_epochs.push(DrainingEpochRecord {
+                    backend_gen: epoch.backend_gen,
+                    weak_epoch: Arc::downgrade(epoch),
+                    reserved_disk_bytes: epoch.allocated_disk_bytes,
+                    pending_unlink_paths: Vec::new(),
+                    reap_in_progress: false,
+                });
+            }
+            old
+        };
+        drop(self.job_tx.lock().take());
+        drop(old_active);
+    }
+
+    /// Drains accepted I/O up to `timeout` and lets the reaper unlink retired segments.
     pub fn shutdown_drain(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        {
-            let mut tx_guard = self.job_tx.lock();
-            if self.shared.shutting_down.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            drop(tx_guard.take());
+        if self.drain_started.swap(true, Ordering::AcqRel) {
+            return;
         }
+        self.stop_admission();
 
         // 1. Wait up to `deadline` for all in-flight I/O jobs to finish.
         let _ = self.shared.inflight.wait_zero_until(deadline);
@@ -1173,25 +1197,7 @@ impl NvmeStore {
             thread::sleep(Duration::from_millis(2));
         }
 
-        // 4. Relinquish active epoch OUTSIDE `backend_state.write()` so `Drop` enqueues to `epoch_reaper`.
-        let old_active = {
-            let mut st = self.shared.backend_state.write();
-            if let Some(old) = st.active_epoch.take() {
-                st.draining_epochs.push(DrainingEpochRecord {
-                    backend_gen: old.backend_gen,
-                    weak_epoch: Arc::downgrade(&old),
-                    reserved_disk_bytes: old.allocated_disk_bytes,
-                    pending_unlink_paths: Vec::new(),
-                    reap_in_progress: false,
-                });
-                Some(old)
-            } else {
-                None
-            }
-        };
-        drop(old_active);
-
-        // 5. Close store's reaper sender so `epoch_reaper` exits once all epoch `Arc`s have dropped.
+        // 4. Close store's reaper sender so `epoch_reaper` exits once all epoch `Arc`s have dropped.
         drop(self.shared.reaper_tx.lock().take());
         let finished_reaper = {
             let mut guard = self.reaper_handle.lock();

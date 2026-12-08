@@ -30,7 +30,8 @@ pub use accept::{
 };
 pub use aof_encode::{AofOp, encode_frame};
 pub use connection::{
-    Connection, DEFAULT_VECTORS, TransportKind, get_requirepass, set_requirepass,
+    Connection, DEFAULT_VECTORS, TransportKind, get_kv_orchestrator, get_requirepass,
+    set_kv_orchestrator, set_requirepass,
 };
 pub use engine::WorkerThread;
 pub use error::NetError;
