@@ -1670,9 +1670,10 @@ fn concurrent_parent_child_commits_and_multimodal_scope_isolation() {
             let mut sub_op = start_sub_op;
             let mut attempts = 0usize;
             loop {
+                let parent_was_done = parent_done.load(Ordering::Acquire);
                 match orch_c.kv_commit(p2, "w-child", sub_op, "default", 1, d1, 1, &m1, &[g1]) {
                     Ok(_) => return sub_op + 1,
-                    Err(KvError::ParentMismatch) if !parent_done.load(Ordering::Acquire) => {
+                    Err(KvError::ParentMismatch) if !parent_was_done => {
                         sub_op += 1;
                         attempts += 1;
                         assert!(attempts < 10_000);
