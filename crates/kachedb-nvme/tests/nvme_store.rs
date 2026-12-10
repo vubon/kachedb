@@ -2120,9 +2120,21 @@ fn test_callback_panic_does_not_kill_io_worker_or_leak_inflight() {
         .unwrap();
     rx2.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
 
-    let snap = store.metrics_snapshot();
-    assert_eq!(snap.kv_inflight_spill_ops, 0);
-    assert_eq!(snap.kv_inflight_spill_bytes, 0);
+    // `accounting_guard` drops right after `on_complete` returns on the worker thread.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = store.metrics_snapshot();
+        if snap.kv_inflight_spill_ops == 0 && snap.kv_inflight_spill_bytes == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "inflight spill accounting did not drain after callback: ops={} bytes={}",
+            snap.kv_inflight_spill_ops,
+            snap.kv_inflight_spill_bytes
+        );
+        std::thread::yield_now();
+    }
 
     drop(h2);
     drop(h1);
