@@ -19,6 +19,8 @@
 
 use kachedb_core::CACHE_LINE_BYTES;
 
+use crate::kvb1::ProtoTensorError;
+
 // ─── TensorDType ──────────────────────────────────────────────────────────────
 
 /// Supported numeric precision types for LLM KV-cache tensors.
@@ -55,6 +57,65 @@ impl TensorDType {
             Self::FP16 | Self::BF16 => 2,
             Self::FP8E4M3 | Self::FP8E5M2 | Self::INT8 => 1,
             Self::INT4 => 1, // 2 elements packed per byte
+        }
+    }
+}
+
+// ─── KvTensorDType ──────────────────────────────────────────────────────────────
+
+/// Supported numeric precision types for LLM KV-cache tensors (`C-01` / `BR4.2`).
+///
+/// Discriminant codes `1..=6` match the frozen `KVB1` binary header specification
+/// identically across Rust and Python. `0`, `INT4`, and unknown discriminants are
+/// explicitly rejected via [`TryFrom<u8>`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvTensorDType {
+    /// 32-bit IEEE 754 float (4 bytes per element).
+    FP32 = 1,
+    /// 16-bit IEEE 754 half-precision float (2 bytes per element).
+    FP16 = 2,
+    /// 16-bit brain float (2 bytes per element). Default for LLaMA/Gemma.
+    BF16 = 3,
+    /// 8-bit float, E4M3 encoding (1 byte per element). FP8 quantisation.
+    FP8E4M3 = 4,
+    /// 8-bit float, E5M2 encoding (1 byte per element).
+    FP8E5M2 = 5,
+    /// 8-bit signed integer (1 byte per element). INT8 quantisation.
+    INT8 = 6,
+}
+
+impl KvTensorDType {
+    /// Returns the storage size in bytes for one element of this dtype.
+    #[inline(always)]
+    pub const fn element_size_bytes(self) -> usize {
+        match self {
+            Self::FP32 => 4,
+            Self::FP16 | Self::BF16 => 2,
+            Self::FP8E4M3 | Self::FP8E5M2 | Self::INT8 => 1,
+        }
+    }
+
+    /// Returns the canonical wire discriminant (`1..=6`).
+    #[inline(always)]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+impl TryFrom<u8> for KvTensorDType {
+    type Error = ProtoTensorError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::FP32),
+            2 => Ok(Self::FP16),
+            3 => Ok(Self::BF16),
+            4 => Ok(Self::FP8E4M3),
+            5 => Ok(Self::FP8E5M2),
+            6 => Ok(Self::INT8),
+            other => Err(ProtoTensorError::UnsupportedDType(other)),
         }
     }
 }

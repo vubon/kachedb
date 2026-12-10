@@ -29,10 +29,16 @@
 
 pub mod channel;
 pub mod error;
+pub mod kv_arena;
 pub mod region;
 pub mod ring;
 
 pub use channel::{IpcSlot, ShmChannel};
 pub use error::ShmError;
+pub use kv_arena::{
+    ARENA_SUPERBLOCK_BYTES, ArenaDescriptor, ClassSlotAllocator, KvArenaError, KvShmArenaConfig,
+    KvShmArenaManager, KvSlabClass, RamSlot, RamSlotRef, SLOT_HEADER_OFFSET, SLOT_PAYLOAD_OFFSET,
+    ShmArena, SlotAllocationState,
+};
 pub use region::ShmRegion;
 pub use ring::{ConsumerState, ShmRingHeader};

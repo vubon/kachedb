@@ -20,6 +20,7 @@ use kachedb_core::{HashedTimingWheel, SlabPool};
 use kachedb_hash::{MAX_KEY_LEN, ShardedSwissTable};
 use kachedb_proto_resp::{
     Command, CommandFrameDecoder, MAX_COMMAND_BYTES, RespError, encode_error, encode_simple_string,
+    raw_frame_is_kv_unix_only,
 };
 use kachedb_vector::VectorIndexRegistry;
 
@@ -32,6 +33,18 @@ const READ_BUF_SIZE: usize = 64 * 1024;
 /// Initial write buffer capacity.
 const WRITE_BUF_SIZE: usize = 64 * 1024;
 
+/// Transport boundary tag distinguishing TCP/TLS connections from kernel-authenticated `AF_UNIX` sockets (`BR1.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportKind {
+    #[default]
+    Tcp,
+    Unix {
+        peer_uid: u32,
+        peer_gid: u32,
+        peer_pid: u32,
+    },
+}
+
 /// Client-specific connection metadata (e.g. protocol version, connection name, auth status).
 #[derive(Debug, Clone)]
 pub struct ClientState {
@@ -40,6 +53,7 @@ pub struct ClientState {
     pub proto_version: u8,
     pub authenticated: bool,
     pub requirepass: Option<Arc<Vec<u8>>>,
+    pub transport_kind: TransportKind,
 }
 
 impl Default for ClientState {
@@ -50,6 +64,7 @@ impl Default for ClientState {
             proto_version: 2,
             authenticated: true,
             requirepass: None,
+            transport_kind: TransportKind::Tcp,
         }
     }
 }
@@ -63,11 +78,13 @@ impl ClientState {
             proto_version: 2,
             authenticated,
             requirepass: password,
+            transport_kind: TransportKind::Tcp,
         }
     }
 }
 
 static REQUIREPASS: RwLock<Option<Vec<u8>>> = RwLock::new(None);
+static KV_ORCHESTRATOR: RwLock<Option<Arc<kachedb_kv::KvCacheOrchestrator>>> = RwLock::new(None);
 
 /// Sets the server-wide authentication password.
 pub fn set_requirepass(password: Option<String>) {
@@ -78,6 +95,30 @@ pub fn set_requirepass(password: Option<String>) {
 /// Returns the server-wide authentication password if configured.
 pub fn get_requirepass() -> Option<Vec<u8>> {
     REQUIREPASS.read().unwrap().clone()
+}
+
+/// Registers or clears the process-wide [`kachedb_kv::KvCacheOrchestrator`] for read-only
+/// TCP/Unix `KVSTATS` and `INFO kvcache` observability (`C-08`, §3.8).
+pub fn set_kv_orchestrator(orchestrator: Option<Arc<kachedb_kv::KvCacheOrchestrator>>) {
+    match KV_ORCHESTRATOR.write() {
+        Ok(mut guard) => *guard = orchestrator,
+        Err(poisoned) => *poisoned.into_inner() = orchestrator,
+    }
+}
+
+/// Returns the registered [`kachedb_kv::KvCacheOrchestrator`], if any.
+pub fn get_kv_orchestrator() -> Option<Arc<kachedb_kv::KvCacheOrchestrator>> {
+    match KV_ORCHESTRATOR.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+pub(crate) fn format_kvcache_info_section() -> String {
+    match get_kv_orchestrator() {
+        Some(orch) => orch.info_kvcache_section(),
+        None => kachedb_kv::KvCacheMetricsSnapshot::default().format_info_section(),
+    }
 }
 
 /// Connection state machine managing the read buffer, parsing incoming commands,
@@ -215,9 +256,16 @@ impl Connection {
                     }
                 }
                 Some((Err(cmd_err), consumed)) => {
+                    let raw_frame = &slice[..consumed];
                     self.read_pos += consumed;
-                    let msg = cmd_err.to_resp_error_msg();
-                    encode_error(&mut self.write_buf, &msg);
+                    if self.client_state.transport_kind == TransportKind::Tcp
+                        && raw_frame_is_kv_unix_only(raw_frame)
+                    {
+                        encode_error(&mut self.write_buf, "ERR kv_tcp_forbidden");
+                    } else {
+                        let msg = cmd_err.to_resp_error_msg();
+                        encode_error(&mut self.write_buf, &msg);
+                    }
                 }
                 None => break, // incomplete frame, wait for more data
             }
@@ -332,6 +380,19 @@ impl Connection {
             }
         }
 
+        // Reject all shared-memory KV control verbs over TCP immediately (`BR1.3`, `NFR3.1.3`).
+        if cmd.is_kv_unix_only() {
+            let is_unix = client_state
+                .as_ref()
+                .is_some_and(|cs| matches!(cs.transport_kind, TransportKind::Unix { .. }));
+            if !is_unix {
+                encode_error(write_buf, "ERR kv_tcp_forbidden");
+                return Ok(true);
+            }
+            encode_error(write_buf, "ERR kv_disabled");
+            return Ok(true);
+        }
+
         if Self::has_oversized_write_key(&cmd) {
             encode_error(
                 write_buf,
@@ -346,6 +407,7 @@ impl Connection {
             | Command::Hello { .. }
             | Command::Client { .. }
             | Command::Info { .. }
+            | Command::KvStats
             | Command::CommandDoc
             | Command::DBSize
             | Command::Type { .. }
@@ -425,6 +487,25 @@ impl Connection {
                 } else {
                     encode_error(write_buf, "ERR Client sent AUTH, but no password is set");
                 }
+                Ok(true)
+            }
+
+            // KV control verbs are handled above before reaching transport-agnostic dispatch.
+            Command::KvHello { .. }
+            | Command::KvAlloc { .. }
+            | Command::KvCommit { .. }
+            | Command::KvAbort { .. }
+            | Command::KvLease { .. }
+            | Command::KvHandoff { .. }
+            | Command::KvRelease { .. }
+            | Command::KvRecover { .. }
+            | Command::KvReleaseOp { .. }
+            | Command::KvGoodbye { .. }
+            | Command::KvPrefetch { .. }
+            | Command::KvStatus { .. }
+            | Command::KvAdminNvmeReopen
+            | Command::KvReservedVerb { .. } => {
+                encode_error(write_buf, "ERR kv_tcp_forbidden");
                 Ok(true)
             }
         }

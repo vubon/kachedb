@@ -19,6 +19,8 @@ LimitMEMLOCK=infinity
 # Hardening / Isolation
 ProtectSystem=strict
 ProtectHome=true
+RuntimeDirectory=kachedb
+RuntimeDirectoryMode=0700
 ReadWritePaths=/var/lib/kachedb /dev/shm
 PrivateTmp=true
 ProtectKernelTunables=true

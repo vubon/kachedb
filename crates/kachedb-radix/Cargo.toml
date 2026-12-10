@@ -1,16 +1,18 @@
 [package]
 name        = "kachedb-radix"
-version     = "0.5.0"
+version     = "0.6.0"
 edition     = "2024"
 description = "KacheDB &[u32] token prefix tree with bottom-up LRU eviction for LLM KV-cache"
 license     = "Apache-2.0 OR MIT"
 
 [dependencies]
 kachedb-core = { path = "../kachedb-core" }
+ahash        = { workspace = true }
+arc-swap     = { workspace = true }
+parking_lot  = { workspace = true }
 smallvec     = { workspace = true }
 log          = { workspace = true }
 thiserror    = { workspace = true }
-arc-swap     = { workspace = true }
 
 [[bench]]
 name    = "radix_tree"

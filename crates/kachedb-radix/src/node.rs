@@ -80,8 +80,7 @@ pub struct RadixNode {
     /// insert / evict. A node with `child_count == 0` is a true leaf.
     pub child_count: AtomicU32,
 
-    /// Child edges, each keyed by the **first token** of the child's
-    /// `TokenBlock` for O(branching_factor) linear search.
+    /// Child edges matched by the child's entire `TokenBlock` in a linear search.
     /// Typical branching factor is very small (2–5) so linear scan beats
     /// hash overhead at this scale.
     pub children: Vec<Box<RadixNode>>,

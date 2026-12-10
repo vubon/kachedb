@@ -17,6 +17,7 @@ pub mod connection;
 pub mod durability;
 pub mod engine;
 pub mod error;
+pub mod kv_unix;
 pub mod shutdown;
 pub mod tls;
 
@@ -28,9 +29,13 @@ pub use accept::{
     get_max_clients, inc_active_clients, set_max_clients,
 };
 pub use aof_encode::{AofOp, encode_frame};
-pub use connection::{Connection, DEFAULT_VECTORS, get_requirepass, set_requirepass};
+pub use connection::{
+    Connection, DEFAULT_VECTORS, TransportKind, get_kv_orchestrator, get_requirepass,
+    set_kv_orchestrator, set_requirepass,
+};
 pub use engine::WorkerThread;
 pub use error::NetError;
+pub use kv_unix::KvUnixControlServer;
 pub use shutdown::ShutdownBarrier;
 pub use tls::{TlsState, init_crypto_provider, load_server_config};
 

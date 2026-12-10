@@ -1,18 +1,21 @@
-//! `kachedb-proto-tensor` — Tensor block descriptors and PagedAttention layout.
+//! `kachedb-proto-tensor` — Tensor block descriptors, `KVB1` framing, and canonical KV keys.
 //!
-//! Defines the in-memory binary format used by KacheDB to describe and expose
-//! LLM KV-cache tensor blocks to Python inference engines without serialisation.
-//!
-//! # Zero-Copy Integration
-//!
-//! Each slab block starts with a [`TensorBlockDescriptor`] header (64 bytes),
-//! followed immediately by the raw key+value tensor payload. Python workers:
-//!
-//! 1. Attach to `/dev/shm/kachedb_{core_id}` via `mmap`.
-//! 2. Read the 64-byte descriptor to recover shape / dtype.
-//! 3. Call `torch.frombuffer(raw_bytes, dtype=...)` to get a zero-copy tensor.
-//! 4. Optionally register with CUDA via `cudaHostRegister()` for async PCIe DMA.
+//! Defines both:
+//! 1. Legacy 64-byte [`TensorBlockDescriptor`] helper exports (backward compatibility).
+//! 2. Frozen 128-byte little-endian [`Kvb1Header`] binary framing (`C-01`), strict
+//!    [`KvTensorDType`] (`1..=6`, rejecting `INT4`/unknown), and canonical BLAKE3 key
+//!    derivations (`KVEC1`, `KVL1`, `KVS2`, `KVG1`).
 
 pub mod descriptor;
+pub mod keys;
+pub mod kvb1;
 
-pub use descriptor::{TENSOR_DESCRIPTOR_MAGIC, TensorBlockDescriptor, TensorDType};
+pub use descriptor::{KvTensorDType, TENSOR_DESCRIPTOR_MAGIC, TensorBlockDescriptor, TensorDType};
+pub use keys::{
+    DOMAIN_EXEC_CONFIG, DOMAIN_GROUP_V1, DOMAIN_LOGICAL_V1, DOMAIN_SGLANG_V2, EngineScheme,
+    ExecConfigInput, GroupBlockKey, LogicalBlockKey, SglangOpaqueKey, compute_layer_group_range,
+    validate_namespace,
+};
+pub use kvb1::{
+    KVB1_HEADER_BYTES, KVB1_MAGIC, KVB1_MAX_PAYLOAD_BYTES, KvLayout, Kvb1Header, ProtoTensorError,
+};

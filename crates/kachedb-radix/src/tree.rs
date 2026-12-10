@@ -130,26 +130,19 @@ impl RadixTree {
             let remaining = &tokens[matched_tokens..];
             let chunk: TokenBlock = remaining.iter().take(TOKENS_PER_BLOCK).copied().collect();
 
-            match find_child(current, chunk[0]) {
-                None => break, // no matching child — prefix ends here
-                Some(child) => {
-                    // Verify the full block matches.
-                    if !child.tokens.iter().zip(chunk.iter()).all(|(a, b)| a == b)
-                        || child.tokens.len() != chunk.len()
-                    {
-                        break; // partial block mismatch
-                    }
-
-                    // Pin and record the matched block.
-                    child.pin();
-                    child.touch(now_ns);
-                    if let Some(id) = child.slab_block_id {
-                        slab_block_ids.push(id);
-                    }
-                    matched_tokens += child.tokens.len();
-                    current = child;
-                }
-            }
+            let Some(child) = find_child_index(current, &chunk) else {
+                break;
+            };
+            let child = current.children[child].as_ref();
+            // Stop immediately at the first `Empty` (`None`) topology node (§3.2).
+            let Some(id) = child.slab_block_id else {
+                break;
+            };
+            child.pin();
+            child.touch(now_ns);
+            slab_block_ids.push(id);
+            matched_tokens += child.tokens.len();
+            current = child;
         }
 
         Ok(LookupResult {
@@ -195,20 +188,17 @@ impl RadixTree {
             // SAFETY: `current` always points into the tree owned by `self`.
             let node = unsafe { &mut *current };
 
-            match find_child_mut(node, chunk[0]) {
+            match find_child_index(node, &chunk) {
                 Some(child_idx) => {
-                    // Existing child — verify full match and advance.
                     let child = &mut node.children[child_idx];
-                    if child.tokens == chunk {
-                        child.touch(now_ns);
-                        pos += child.tokens.len();
-                        current = &mut **child;
-                    } else {
-                        // Partial match: existing node diverges mid-block.
-                        // For Phase 1 simplicity, we stop here.
-                        // Full edge-splitting will be added in Phase 2.
-                        break;
+                    // Allow repopulating an `Empty` (`None`) topology node in place (§3.2).
+                    if child.slab_block_id.is_none() {
+                        child.slab_block_id = slab_ids.get(slab_cursor).copied();
+                        slab_cursor += 1;
                     }
+                    child.touch(now_ns);
+                    pos += child.tokens.len();
+                    current = &mut **child;
                 }
                 None => {
                     // No matching child — create a new node.
@@ -225,8 +215,9 @@ impl RadixTree {
                     nodes_inserted += 1;
                     self.node_count += 1;
 
-                    // Advance current to the newly inserted child.
-                    current = &mut **node.children.last_mut().unwrap();
+                    // Advance current to the newly inserted child without `.unwrap()`.
+                    let last_idx = node.children.len() - 1;
+                    current = &mut *node.children[last_idx];
                 }
             }
         }
@@ -275,6 +266,11 @@ impl RadixTree {
     /// Returns [`RadixError::NoEvictableLeaf`] if all nodes are pinned or
     /// have active children.
     pub fn evict_lru(&mut self) -> Result<Option<SlabBlockId>, RadixError> {
+        // Prune any unpinned `Empty` (`slab_block_id == None`) leaves bottom-up first so cleared
+        // internal nodes whose descendants later evicted never permanently pin ancestor slabs.
+        let pruned = prune_empty_unpinned_leaves(&mut self.root);
+        self.node_count = self.node_count.saturating_sub(pruned);
+
         // Collect (last_accessed_ns, path to evictable leaf).
         // We find the parent of the target so we can remove it.
         let result = find_lru_leaf_parent(&mut self.root);
@@ -299,6 +295,13 @@ impl RadixTree {
         }
     }
 
+    /// Clears `slab_block_id` to `None` (`Empty` topology node) for the node matching `target`
+    /// while preserving internal branch topology and descendants (§3.2, §3.4).
+    /// Returns false while the slab is pinned or when the slab ID is absent.
+    pub fn clear_node_slab(&mut self, target: SlabBlockId) -> bool {
+        clear_slab_recursive(&mut self.root, target)
+    }
+
     /// Returns the number of evictable leaf nodes currently in the tree.
     pub fn evictable_count(&self) -> usize {
         count_evictable(&self.root)
@@ -313,19 +316,46 @@ impl Default for RadixTree {
 
 // ─── Private Helpers ──────────────────────────────────────────────────────────
 
-/// Finds an immutable child whose first token matches `first_token`.
-fn find_child(node: &RadixNode, first_token: u32) -> Option<&RadixNode> {
+/// Finds the child labeled with the entire token block, including its length.
+fn find_child_index(node: &RadixNode, tokens: &[u32]) -> Option<usize> {
     node.children
         .iter()
-        .find(|c| c.first_token() == Some(first_token))
-        .map(|c| c.as_ref())
+        .position(|child| child.tokens.as_slice() == tokens)
 }
 
-/// Finds the index of a mutable child whose first token matches `first_token`.
-fn find_child_mut(node: &RadixNode, first_token: u32) -> Option<usize> {
-    node.children
-        .iter()
-        .position(|c| c.first_token() == Some(first_token))
+fn clear_slab_recursive(node: &mut RadixNode, target: SlabBlockId) -> bool {
+    if node.slab_block_id == Some(target) {
+        if node.ref_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return false;
+        }
+        node.slab_block_id = None;
+        return true;
+    }
+    for child in &mut node.children {
+        if clear_slab_recursive(child, target) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bottom-up removal of unpinned `Empty` (`slab_block_id == None`) leaves (`child_count == 0`).
+fn prune_empty_unpinned_leaves(node: &mut RadixNode) -> usize {
+    let mut removed = 0usize;
+    let mut idx = 0usize;
+    while idx < node.children.len() {
+        removed += prune_empty_unpinned_leaves(&mut node.children[idx]);
+        let child = &node.children[idx];
+        if child.slab_block_id.is_none() && child.children.is_empty() && child.is_evictable() {
+            node.children.swap_remove(idx);
+            node.child_count
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            removed += 1;
+        } else {
+            idx += 1;
+        }
+    }
+    removed
 }
 
 /// Recursively counts evictable nodes.
@@ -461,6 +491,31 @@ mod tests {
     }
 
     #[test]
+    fn sibling_blocks_with_the_same_first_token_lookup_independently() {
+        let mut tree = RadixTree::new();
+        let mut left = ids(0, 32);
+        let mut right = left.clone();
+        right[17] = 99;
+
+        tree.insert(&left, &[slab(10), slab(11)]).unwrap();
+        tree.insert(&right, &[slab(12)]).unwrap();
+        assert_eq!(tree.node_count(), 4);
+        assert_eq!(
+            tree.lookup(&left).unwrap().slab_block_ids,
+            [slab(10), slab(11)]
+        );
+        assert_eq!(
+            tree.lookup(&right).unwrap().slab_block_ids,
+            [slab(10), slab(12)]
+        );
+
+        left[17] = 100;
+        let miss = tree.lookup(&left).unwrap();
+        assert_eq!(miss.matched_tokens, TOKENS_PER_BLOCK);
+        assert_eq!(miss.slab_block_ids, [slab(10)]);
+    }
+
+    #[test]
     fn full_hit_detection() {
         let mut tree = RadixTree::new();
         let tokens = ids(0, 16);
@@ -499,5 +554,57 @@ mod tests {
         assert_eq!(tree.evictable_count(), 0);
         let err = tree.evict_lru();
         assert!(matches!(err, Err(RadixError::NoEvictableLeaf)));
+    }
+
+    #[test]
+    fn clearing_slab_waits_for_the_original_reader_to_unpin() {
+        let mut tree = RadixTree::new();
+        let tokens = ids(0, 16);
+        tree.insert(&tokens, &[slab(10)]).unwrap();
+        let held = tree.lookup(&tokens).unwrap();
+        assert!(!tree.clear_node_slab(slab(10)));
+        tree.unpin(&held.slab_block_ids);
+        assert!(tree.clear_node_slab(slab(10)));
+
+        assert_eq!(tree.insert(&tokens, &[slab(11)]).unwrap(), 0);
+        assert_eq!(tree.evict_lru().unwrap(), Some(slab(11)));
+    }
+
+    #[test]
+    fn lookup_stops_at_empty_internal_node_and_insert_repopulates_in_place() {
+        let mut tree = RadixTree::new();
+        let seq = ids(0, 32);
+        tree.insert(&seq, &[slab(10), slab(11)]).unwrap();
+        assert_eq!(tree.node_count(), 3);
+
+        // Evict internal node's backing slab while keeping descendant slab(11).
+        assert!(tree.clear_node_slab(slab(10)));
+        let after_clear = tree.lookup(&seq).unwrap();
+        assert_eq!(after_clear.matched_tokens, 0);
+        assert!(after_clear.slab_block_ids.is_empty());
+
+        // Re-commit repopulates the Empty internal node without duplicating topology.
+        let inserted = tree.insert(&seq[..16], &[slab(20)]).unwrap();
+        assert_eq!(inserted, 0);
+        assert_eq!(tree.node_count(), 3);
+
+        let restored = tree.lookup(&seq).unwrap();
+        assert_eq!(restored.matched_tokens, 32);
+        assert_eq!(restored.slab_block_ids, vec![slab(20), slab(11)]);
+        tree.unpin(&restored.slab_block_ids);
+    }
+
+    #[test]
+    fn evict_lru_prunes_empty_leaves_so_ancestors_remain_evictable() {
+        let mut tree = RadixTree::new();
+        let seq = ids(0, 48);
+        tree.insert(&seq, &[slab(9), slab(10), slab(11)]).unwrap();
+        assert_eq!(tree.node_count(), 4);
+
+        // Clear middle node `slab(10)` to `Empty`, then evict leaf `slab(11)` and ancestor `slab(9)`.
+        assert!(tree.clear_node_slab(slab(10)));
+        assert_eq!(tree.evict_lru().unwrap(), Some(slab(11)));
+        assert_eq!(tree.evict_lru().unwrap(), Some(slab(9)));
+        assert_eq!(tree.node_count(), 1);
     }
 }

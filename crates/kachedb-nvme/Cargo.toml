@@ -1,0 +1,19 @@
+[package]
+name = "kachedb-nvme"
+version = "0.6.0"
+edition = "2024"
+description = "Volatile Tier 3 NVMe warm block store for KacheDB hierarchical KV-cache offloading"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+kachedb-proto-tensor = { path = "../kachedb-proto-tensor" }
+kachedb-shm = { path = "../kachedb-shm" }
+crc32fast = { workspace = true }
+crossbeam-channel = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }

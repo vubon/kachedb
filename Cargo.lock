@@ -46,6 +46,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -56,6 +62,19 @@ name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
+
+[[package]]
+name = "blake3"
+version = "1.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures",
+]
 
 [[package]]
 name = "bumpalo"
@@ -138,6 +157,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
 name = "core_affinity"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -146,6 +171,15 @@ dependencies = [
  "libc",
  "num_cpus",
  "winapi",
+]
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -359,14 +393,14 @@ dependencies = [
 
 [[package]]
 name = "kachedb-bench"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "kachedb-proto-resp",
 ]
 
 [[package]]
 name = "kachedb-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crc32fast",
  "kachedb-proto-resp",
@@ -374,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cfg-if",
  "core_affinity",
@@ -389,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-hash"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "cfg-if",
@@ -403,8 +437,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kachedb-kv"
+version = "0.6.0"
+dependencies = [
+ "ahash",
+ "blake3",
+ "crc32fast",
+ "crossbeam-channel",
+ "kachedb-nvme",
+ "kachedb-proto-tensor",
+ "kachedb-radix",
+ "kachedb-shm",
+ "log",
+ "parking_lot",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
 name = "kachedb-net"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cfg-if",
  "crc32fast",
@@ -413,7 +465,10 @@ dependencies = [
  "io-uring",
  "kachedb-core",
  "kachedb-hash",
+ "kachedb-kv",
+ "kachedb-nvme",
  "kachedb-proto-resp",
+ "kachedb-shm",
  "kachedb-vector",
  "libc",
  "log",
@@ -426,8 +481,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kachedb-nvme"
+version = "0.6.0"
+dependencies = [
+ "crc32fast",
+ "crossbeam-channel",
+ "io-uring",
+ "kachedb-proto-tensor",
+ "kachedb-shm",
+ "libc",
+ "log",
+ "parking_lot",
+ "thiserror",
+]
+
+[[package]]
 name = "kachedb-proto-resp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "log",
@@ -437,8 +507,10 @@ dependencies = [
 
 [[package]]
 name = "kachedb-proto-tensor"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "blake3",
+ "crc32fast",
  "kachedb-core",
  "log",
  "thiserror",
@@ -446,26 +518,30 @@ dependencies = [
 
 [[package]]
 name = "kachedb-radix"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "ahash",
  "arc-swap",
  "criterion",
  "kachedb-core",
  "log",
+ "parking_lot",
  "smallvec",
  "thiserror",
 ]
 
 [[package]]
 name = "kachedb-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cfg-if",
  "crc32fast",
  "crossbeam-channel",
  "kachedb-core",
  "kachedb-hash",
+ "kachedb-kv",
  "kachedb-net",
+ "kachedb-nvme",
  "kachedb-proto-resp",
  "kachedb-proto-tensor",
  "kachedb-radix",
@@ -483,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-shm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cfg-if",
  "criterion",
@@ -491,12 +567,13 @@ dependencies = [
  "kachedb-proto-tensor",
  "libc",
  "log",
+ "parking_lot",
  "thiserror",
 ]
 
 [[package]]
 name = "kachedb-vector"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "cfg-if",
