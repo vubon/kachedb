@@ -5,6 +5,27 @@ All notable changes to **KacheDB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.6.0] — Unreleased
+
+### 🚀 Hierarchical KV-Cache Offloader (GPU VRAM → CPU RAM → NVMe SSD)
+
+- **Opt-In Cross-Process Tier 2 Shared Payload Arenas (`kachedb-shm`, `kachedb-proto-tensor`):**
+  - Added strict opt-in `kv-cache-enabled no` default (removing legacy unused startup `_shm_channel` allocation so 64 MiB `/dev/shm` containers and `kachedb-mcp`/`kachedb-proxy` incur zero `/dev/shm` overhead).
+  - Implemented per-boot unique-inode 4 KiB-aligned `/dev/shm` arenas (`O_CREAT | O_EXCL`, mode `0600`, `statvfs` 1.05× capacity pre-flight, `posix_fallocate` / pre-touch, zero `ftruncate()` on live inodes) with superblock-inclusive per-class budgets (`Kv64KB`, `Kv256KB`, `Kv2MB`).
+  - Froze 128-byte little-endian `KVB1` framing with IEEE 802.3 CRC32 and strict Rust ↔ Python dtype parity (`FP32`, `FP16`, `BF16`, `FP8E4M3`, `FP8E5M2`, `INT8`, rejecting `INT4` and unknown dtypes).
+  - Implemented canonical BLAKE3 key schemes (`LogicalBlockKeyV1` `KVL1`, `SglangOpaqueKeyV1` `KVS2`, `GroupBlockKeyV1` `KVG1`) with Mode A/B contiguous layer-group validation.
+- **Tier 3 Volatile NVMe Warm Block Store (`kachedb-nvme`):**
+  - Added `crates/kachedb-nvme` (`kv-nvme-enabled no` default) with exclusive `flock`, Linux `statx(STATX_DIOALIGN)` independent memory/offset alignment probing (`io_uring_direct` → `pread_direct` → `pread_buffered` + `POSIX_FADV_DONTNEED`), and macOS `pread`/`pwrite` + `F_NOCACHE`.
+  - Implemented offset-aware tier transfers with fresh target-tier `KVB1` generation/CRC32 rewrites (never mutating live RAM headers), weak-tracked draining epochs + lock-free `Drop` → `epoch_reaper` close/unlink accounting release, device I/O circuit breaker (`disabled_degraded` / `runtime_degraded`), and atomic serialized `KVADMIN NVME REOPEN`.
+- **Single-Owner Tier Coordinator, Full-Key Radix & Control Plane (`kachedb-kv`, `kachedb-radix`, `kachedb-proto-resp`, `kachedb-net`, `kachedb-server`):**
+  - Replaced legacy `chunk[0]`-only lookup in `kachedb-radix` with full canonical `(engine_scheme, tokens)` edge indexing, variable-chunk splitting, RCU `EpochTree` snapshots, and `Empty` topology-node repopulation.
+  - Added `crates/kachedb-kv` enforcing the 6-level lock hierarchy, single-owner `BlockEntry`/`IoOpTicket` residency, per-lease `(lease_id, holder_session_id)` holds, OS peer-auth Unix sockets (`SO_PEERCRED` / `LOCAL_PEERPID`+`getpeereid`), Linux `pidfd` `POLLIN` / macOS lockfile liveness, CUDA `Quarantined` protection, atomic pre-mutation `op_table` idempotency (`InFlight`/`Completed`, overflow-safe `saturating_sub` window, `KVRECOVER`/`KVRELEASE_OP`), watermark & reserve-refill spilling, Clock-LRU eviction, and synchronous `kv-metadata-max-mb` admission.
+  - Added full RESP KV command suite (`KVHELLO`, `KVALLOC`, `KVCOMMIT`, `KVABORT`, `KVLEASE`, `KVHANDOFF`, `KVRELEASE`, `KVRECOVER`, `KVRELEASE_OP`, `KVGOODBYE`, `KVPREFETCH`, `KVSTATUS`, `KVSTATS`, `INFO kvcache`, `KVADMIN NVME REOPEN`) while preserving `INFO server` `kachedb_version:` verbatim.
+
+### 🛡️ Backward Compatibility (`C-08`)
+- Verified `kachedb-mcp` (`KacheClient`, `INFO server`, `MSET`, `--no-shm`) and `kachedb-proxy` (TCP RESP `GET`, `SET`, `VADD`, `VSEARCH`) compatibility with zero `/dev/shm` files created under default `kv-cache-enabled no`.
+- Coordinated release counterpart: `kachedb-py v0.5.0`.
+
 ## [v0.5.0] — 2026-11-21
 
 ### ⚠️ Upgrade & Compatibility Notes
