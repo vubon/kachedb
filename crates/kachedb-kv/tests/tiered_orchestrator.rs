@@ -428,7 +428,10 @@ fn spill_status_prefetch_promote_and_lease_bit_exact_roundtrip() {
     // Clear clock_ref (first scan pass) and spill both groups to Tier 3 NVMe.
     let _ = orch.submit_spills_for_class(KvSlabClass::Kv64KB, 2);
     wait_until(Duration::from_secs(3), || {
-        orch.kv_status("default", &[d0]).unwrap() == vec![KvBlockTierStatus::Nvme]
+        let snap = orch.metrics_snapshot();
+        snap.kv_tier3_blocks == 2
+            && snap.kv_tier2_blocks == 0
+            && orch.kv_status("default", &[d0]).unwrap() == vec![KvBlockTierStatus::Nvme]
     });
     assert_eq!(orch.metrics_snapshot().kv_tier3_blocks, 2);
     assert_eq!(orch.metrics_snapshot().kv_tier2_blocks, 0);
@@ -447,7 +450,10 @@ fn spill_status_prefetch_promote_and_lease_bit_exact_roundtrip() {
     assert_eq!(pf.missing, 1);
 
     wait_until(Duration::from_secs(3), || {
-        orch.kv_status("default", &[d0]).unwrap() == vec![KvBlockTierStatus::Ram]
+        let snap = orch.metrics_snapshot();
+        snap.kv_promotions_total == 2
+            && snap.kv_tier3_blocks == 0
+            && orch.kv_status("default", &[d0]).unwrap() == vec![KvBlockTierStatus::Ram]
     });
     assert_eq!(orch.metrics_snapshot().kv_promotions_total, 2);
     assert_eq!(orch.metrics_snapshot().kv_tier3_blocks, 0);
