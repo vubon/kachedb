@@ -12,7 +12,18 @@ pub use rustls::ServerConnection;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 pub use rustls::server::ServerConfig;
 
+/// Returns the configured Ring `CryptoProvider`.
+///
+/// `rustls` 0.23.49 deprecated `ring::default_provider()` in favor of post-quantum
+/// providers (`aws-lc-rs`). KacheDB intentionally stays on `ring` for pure-Rust
+/// cross-arch Docker builds without native CMake/NASM toolchains.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Initializes the default crypto provider (Ring) if not already set.
+#[allow(deprecated)]
 pub fn init_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -64,7 +75,10 @@ pub fn load_server_config(
             )
         })?;
 
-    let builder = ServerConfig::builder();
+    let provider = ring_provider();
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| IoError::new(ErrorKind::InvalidInput, format!("Protocol error: {e}")))?;
 
     let config = if let Some(ca) = ca_path {
         let ca_file = File::open(ca).map_err(|e| {
@@ -83,9 +97,12 @@ pub fn load_server_config(
                 IoError::new(ErrorKind::InvalidInput, format!("CA store error: {e}"))
             })?;
         }
-        let client_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-            .build()
-            .map_err(|e| IoError::new(ErrorKind::InvalidInput, format!("Verifier error: {e}")))?;
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            provider,
+        )
+        .build()
+        .map_err(|e| IoError::new(ErrorKind::InvalidInput, format!("Verifier error: {e}")))?;
         builder
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(certs, key)
