@@ -393,14 +393,14 @@ dependencies = [
 
 [[package]]
 name = "kachedb-bench"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "kachedb-proto-resp",
 ]
 
 [[package]]
 name = "kachedb-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "crc32fast",
  "getrandom 0.3.4",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cfg-if",
  "core_affinity",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-hash"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ahash",
  "cfg-if",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-kv"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ahash",
  "blake3",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-net"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cfg-if",
  "crc32fast",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-nvme"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "crc32fast",
  "crossbeam-channel",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-proto-resp"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "criterion",
  "log",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-proto-tensor"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-radix"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-server"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cfg-if",
  "crc32fast",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-shm"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cfg-if",
  "criterion",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "kachedb-vector"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ahash",
  "cfg-if",

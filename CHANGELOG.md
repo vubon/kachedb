@@ -5,6 +5,12 @@ All notable changes to **KacheDB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.1] — 2026-12-14
+
+### 🔒 Security
+- Upgraded `rustls` from `0.23.43` to `0.23.49` (raising the workspace floor to `0.23.46`, `ring` + `std` features only), resolving Dependabot alerts `#1` (`GHSA-2mjx-qc3c-rqvc`), `#2` (`GHSA-h2v8-394m-p7vv`), `#3` (`GHSA-c8m5-c952-6cm4`), and `#4` (`GHSA-w44r-93j7-qv28`).
+- Migrated `kachedb-net` TLS server and mTLS client-verifier builders to explicit `*_with_provider(...)` APIs for `rustls 0.23.49` compatibility.
+
 ## [v0.7.0] — 2026-12-13
 
 ### ⚠️ Upgrade & Compatibility Notes
