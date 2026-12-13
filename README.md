@@ -23,7 +23,7 @@
 **KacheDB** is an open-source, next-generation in-memory engine engineered from first principles in Rust. It unifies microsecond-latency application caching with high-throughput LLM tensor memory management in a single zero-copy architecture:
 
 * ⚡ **Microsecond App Cache**: Wire-compatible Redis & Valkey engine (RESP2 / RESP3 wire protocol) powered by an AVX-512 / NEON SIMD Swiss Table, an explicit 2 MB Megaslab bump allocator, S3-FIFO eviction, and strictly bounded $\mathcal{O}(1)$ timing wheels.
-* 🔍 **Keyspace & Hash Cursor Scanning**: Non-blocking `SCAN` and `HSCAN` cursor iteration across 256 shards using home-bucket bit-reversed cursors, zero-allocation glob pattern matching (`*`, `?`, `[...]`), ReDoS backtracking protection, and 40-byte inline Short String Optimization (SSO).
+* 🔍 **Keyspace & Hash Cursor Scanning**: Non-blocking `SCAN` and `HSCAN` cursor iteration across 256 shards using home-bucket bit-reversed cursors, zero-allocation glob pattern matching (`*`, `?`, `[...]`), ReDoS backtracking protection, and 36-byte inline Short String Optimization (SSO).
 * 🤖 **LLM KV-Cache Offloader**: Hierarchical `&[u32]` token prefix tree and zero-copy POSIX Shared Memory (`/dev/shm`) lock-free SPSC ring buffers for vLLM, SGLang, and PyTorch (17.6M msgs/sec, sub-50ns tensor sharing, 0 socket copies).
 * 🔒 **Encrypted ACID Durability**: Append-Only File (AOF) and Snapshot Format V7 (`KDB\x07`) with streaming hardware-accelerated `AES-256-GCM` or `ChaCha20-Poly1305` encryption-at-rest.
 

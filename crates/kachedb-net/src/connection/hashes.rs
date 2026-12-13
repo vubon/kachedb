@@ -31,7 +31,7 @@ pub fn handle_hashes(
     write_buf: &mut Vec<u8>,
     table: &ShardedSwissTable,
     pool: &mut impl SlotAllocator,
-    now_sec: u32,
+    now_ms: u64,
     mut timing_wheel: Option<&mut HashedTimingWheel>,
 ) -> Result<bool, NetError> {
     match cmd {
@@ -42,7 +42,7 @@ pub fn handle_hashes(
             let mut new_fields_count = 0i64;
 
             let res: Result<(), &str> = table.with_shard_mut(h, |shard| {
-                let old_slot = match shard.lookup_key_checked(h, key, now_sec) {
+                let old_slot = match shard.lookup_key_checked(h, key, now_ms) {
                     Some(entry) if entry.value_type != VALUE_TYPE_HASH => {
                         return Err(
                             "WRONGTYPE Operation against a key holding the wrong kind of value",
@@ -59,7 +59,7 @@ pub fn handle_hashes(
                 let target_class =
                     hash_slab_class(needed_bytes).ok_or("ERR hash exceeds the 4096-byte limit")?;
 
-                if let Some(entry) = shard.lookup_key_checked(h, key, now_sec) {
+                if let Some(entry) = shard.lookup_key_checked(h, key, now_ms) {
                     let cur_class = SlabClassType::for_size(entry.value_len as usize);
                     let mut in_place_success = false;
 
@@ -146,7 +146,7 @@ pub fn handle_hashes(
                         }
                     }
 
-                    let old_expire = entry.expire_at_secs;
+                    let old_expire = entry.expires_at_ms;
                     let old_block_id = entry.slab_block_id;
                     match shard.insert_typed_with_key(
                         h,
@@ -237,7 +237,7 @@ pub fn handle_hashes(
         Command::HGet { key, field } => {
             let h = hash_key(key);
             table.with_shard(h, |shard| {
-                if let Some(entry) = shard.lookup_key_checked(h, key, now_sec) {
+                if let Some(entry) = shard.lookup_key_checked(h, key, now_ms) {
                     if entry.value_type != VALUE_TYPE_HASH {
                         encode_error(
                             write_buf,
@@ -266,7 +266,7 @@ pub fn handle_hashes(
             let mut block_to_free = None;
 
             let res: Result<(), &str> = table.with_shard_mut(h, |shard| {
-                if let Some(entry) = shard.lookup_key_checked(h, key, now_sec) {
+                if let Some(entry) = shard.lookup_key_checked(h, key, now_ms) {
                     if entry.value_type != VALUE_TYPE_HASH {
                         return Err(
                             "WRONGTYPE Operation against a key holding the wrong kind of value",
@@ -308,7 +308,7 @@ pub fn handle_hashes(
         Command::HExists { key, field } => {
             let h = hash_key(key);
             table.with_shard(h, |shard| {
-                if let Some(entry) = shard.lookup_key_checked(h, key, now_sec) {
+                if let Some(entry) = shard.lookup_key_checked(h, key, now_ms) {
                     if entry.value_type != VALUE_TYPE_HASH {
                         encode_error(
                             write_buf,
@@ -336,7 +336,7 @@ pub fn handle_hashes(
         Command::HLen { key } => {
             let h = hash_key(key);
             table.with_shard(h, |shard| {
-                if let Some(entry) = shard.lookup_key_checked(h, key, now_sec) {
+                if let Some(entry) = shard.lookup_key_checked(h, key, now_ms) {
                     if entry.value_type != VALUE_TYPE_HASH {
                         encode_error(
                             write_buf,
@@ -357,7 +357,7 @@ pub fn handle_hashes(
         Command::HGetAll { key } => {
             let h = hash_key(key);
             table.with_shard(h, |shard| {
-                if let Some(entry) = shard.lookup_key_checked(h, key, now_sec) {
+                if let Some(entry) = shard.lookup_key_checked(h, key, now_ms) {
                     if entry.value_type != VALUE_TYPE_HASH {
                         encode_error(
                             write_buf,
@@ -400,7 +400,7 @@ pub fn handle_hashes(
             let compiled = pattern.map(CompiledPattern::new);
             let h = hash_key(key);
             table.with_shard(h, |shard| {
-                if let Some(entry) = shard.lookup_key_checked(h, key, now_sec) {
+                if let Some(entry) = shard.lookup_key_checked(h, key, now_ms) {
                     if entry.value_type != VALUE_TYPE_HASH {
                         encode_error(
                             write_buf,

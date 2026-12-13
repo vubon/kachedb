@@ -214,6 +214,32 @@ fn free_port() -> u16 {
 }
 
 #[test]
+fn info_reports_elapsed_uptime_in_seconds() {
+    let store = Store::new("info-uptime");
+    let port = free_port();
+    let started = Instant::now();
+    let (_server, mut client) = Running::start(&mut store.server(port, false), port);
+    let uptime = |client: &mut Client| {
+        let Reply::Bulk(Some(info)) = client.request(&[b"INFO"]) else {
+            panic!("expected INFO reply");
+        };
+        std::str::from_utf8(&info)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("uptime_in_seconds:"))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let first = uptime(&mut client);
+    assert!(first <= started.elapsed().as_secs());
+    std::thread::sleep(Duration::from_secs(1));
+    let second = uptime(&mut client);
+    assert!(second > first);
+    assert!(second <= started.elapsed().as_secs());
+}
+
+#[test]
 fn restart_replays_only_the_checkpoint_suffix() {
     let store = Store::new("checkpoint");
     let port1 = free_port();
@@ -261,7 +287,7 @@ fn restart_replays_only_the_checkpoint_suffix() {
     assert!(server.exit(libc::SIGTERM).success());
 
     let snapshot = fs::read(store.0.join("snapshot.kdb")).unwrap();
-    assert_eq!(&snapshot[..4], b"KDB\x07");
+    assert_eq!(&snapshot[..4], b"KDB\x08");
     assert_eq!(snapshot[16], 1);
     assert_eq!(u64::from_le_bytes(snapshot[33..41].try_into().unwrap()), 6);
     let port2 = free_port();

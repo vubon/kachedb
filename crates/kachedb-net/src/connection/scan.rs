@@ -13,7 +13,7 @@ pub fn handle_scan(
     cmd: Command<'_>,
     write_buf: &mut Vec<u8>,
     table: &ShardedSwissTable,
-    now_sec: u32,
+    now_ms: u64,
 ) -> Result<bool, NetError> {
     match cmd {
         Command::Scan {
@@ -49,7 +49,7 @@ pub fn handle_scan(
                 compiled.as_ref(),
                 target_count,
                 type_code,
-                now_sec,
+                now_ms,
                 |key| {
                     encode_bulk_string(&mut keys_payload, key);
                     key_count += 1;

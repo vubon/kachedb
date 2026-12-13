@@ -5,6 +5,26 @@ All notable changes to **KacheDB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.0] — 2026-12-13
+
+### ⚠️ Upgrade & Compatibility Notes
+- **Snapshot Format V8 (`KDB\x08`):** KV entry deadlines are now stored in `u64` milliseconds (`KDB\x08`). Existing `V5`–`V7` snapshots hydrate cleanly on startup (converting legacy second-resolution deadlines to milliseconds), **but** once a `v0.7.0` server saves a `KDB\x08` snapshot it cannot be downgraded to `v0.6.0`.
+
+### 🚀 Lease-Safe KV-Cache Namespace Invalidation
+- **Versioned Namespace Registry & O(1) Cutoff (`kachedb-kv`, `kachedb-radix`):**
+  - Added per-namespace boot-local generation registry (`kv-max-namespaces 1024`, configurable via `kachedb.conf` and `--kv-max-namespaces`), OS CSPRNG `<arena_epoch>.<32-hex>` boot token (fails closed on missing entropy), generation-qualified manifest keys and v1 radix scopes (`generation_radix_scope`), and a complete 10-row lock-order table in `crates/kachedb-kv/src/namespace.rs`.
+  - Preserved in-flight read leases, `KVHANDOFF`, replay, and `KVRECOVER` across invalidation while fencing stale/mixed-generation `KVCOMMIT` writes with `ERR kv_namespace_changed`.
+  - Added zero-dilution O(1) cutover into a fair per-namespace `RetirementQueue` with bounded 64-step ticks, incremental `prune_retired_path`, retired-first Clock-LRU & spill-pressure priority, 10 new `kv_namespace_*` metrics, and structured `event=kv_namespace_invalidate` audit logging.
+- **Control Plane & CLI (`kachedb-proto-resp`, `kachedb-net`, `kachedb-cli`, `kachedb-server`):**
+  - Added `KVADMIN NAMESPACE INFO <ns>` and `KVADMIN NAMESPACE INVALIDATE <ns> <boot_token> <generation> <request_id>` on a dedicated `namespace_ops` channel (exempt from `MAX_PENDING_MUTATIONS`), TCP isolation (`ERR kv_tcp_forbidden`), and `kv_namespace_invalidation:1` capability advertisement in `KVSTATS`/`INFO kvcache`.
+  - Added `kachedb-cli kv namespace info|invalidate --unix-socket <path> <ns>` with interactive confirmation, `--yes`, explicit precondition flags, and distinct exit codes.
+
+### 🛡️ Core Engine Hardening
+- Upgraded KV TTL deadlines to `u64` milliseconds across `kachedb-core`, `kachedb-hash`, `kachedb-net`, and `kachedb-server`.
+- Reclaimed expired flat-vector slots during AOF replay (`replay_vector_write`) while preserving logged absolute deadlines.
+- Sampled per-command `now_ms` inside pipelined execution and reported elapsed process uptime seconds in `INFO server`.
+- Coordinated release counterpart: `kachedb-py v0.6.0`.
+
 ## [v0.6.0] — 2026-12-10
 
 ### 🚀 Hierarchical KV-Cache Offloader (GPU VRAM → CPU RAM → NVMe SSD)

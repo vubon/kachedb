@@ -44,6 +44,7 @@ pub enum AofOp {
     MSet = 0x0a,
     Command = 0x0b,
     Generation = 0x0c,
+    PutMs = 0x0d,
 }
 
 impl TryFrom<u8> for AofOp {
@@ -63,6 +64,7 @@ impl TryFrom<u8> for AofOp {
             0x0a => Ok(Self::MSet),
             0x0b => Ok(Self::Command),
             0x0c => Ok(Self::Generation),
+            0x0d => Ok(Self::PutMs),
             _ => Err(()),
         }
     }

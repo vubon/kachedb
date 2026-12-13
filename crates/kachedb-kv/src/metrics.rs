@@ -70,6 +70,13 @@ impl PaddedAtomicU64 {
 /// quarantine, and release boundaries (§3.8).
 #[derive(Debug, Default)]
 pub struct KvMetrics {
+    pub namespace_invalidations: PaddedAtomicU64,
+    pub namespace_conflicts: PaddedAtomicU64,
+    pub namespace_stale_commits: PaddedAtomicU64,
+    pub namespace_retirement_wakes: PaddedAtomicU64,
+    pub namespace_retirement_pending: PaddedAtomicU64,
+    pub namespace_retired_ram_bytes: PaddedAtomicU64,
+    pub namespace_retired_nvme_bytes: PaddedAtomicU64,
     pub tier2_blocks: PaddedAtomicU64,
     pub tier2_bytes: PaddedAtomicU64,
     pub tier2_class_blocks: [PaddedAtomicU64; 3],

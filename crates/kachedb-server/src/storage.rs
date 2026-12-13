@@ -4,7 +4,6 @@ use std::error::Error;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use kachedb_hash::ShardedSwissTable;
 use kachedb_net::durability::{self, Checkpoint};
@@ -121,12 +120,7 @@ pub fn start(
             &config.snapshot_path,
             table,
             vectors,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .try_into()
-                .unwrap_or(u32::MAX),
+            kachedb_core::epoch_millis(),
             Some(encryption),
         )
     {

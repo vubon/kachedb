@@ -1,6 +1,6 @@
 [package]
 name        = "kachedb-kv"
-version     = "0.6.0"
+version     = "0.7.0"
 edition     = "2024"
 description = "KacheDB Tier-2 KV-cache manifest, session idempotency, and lease orchestrator"
 license     = "Apache-2.0 OR MIT"
@@ -18,3 +18,4 @@ smallvec             = { workspace = true }
 ahash                = { workspace = true }
 thiserror            = { workspace = true }
 log                  = { workspace = true }
+getrandom            = "0.3.4"

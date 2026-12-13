@@ -11,7 +11,7 @@ use kachedb_kv::{
     AllocSlotReply, CommitGroupSpec, KvBlockTierStatus, KvCacheOrchestrator, KvError,
     KvOrchestratorConfig, PeerCreds, compute_v1_radix_scope_key,
 };
-use kachedb_nvme::{NvmeConfig, NvmeStore};
+use kachedb_nvme::{NvmeConfig, NvmeStore, PostIoHook};
 use kachedb_proto_tensor::{
     EngineScheme, ExecConfigInput, GroupBlockKey, KvLayout, KvTensorDType, Kvb1Header,
     LogicalBlockKey, SglangOpaqueKey, compute_layer_group_range,
@@ -174,6 +174,15 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut cond: F) {
 }
 
 fn pressure_env(tag: &str, metadata_max_bytes: u64, nvme_active: bool) -> TieredTestEnv {
+    pressure_env_with_hook(tag, metadata_max_bytes, nvme_active, None)
+}
+
+fn pressure_env_with_hook(
+    tag: &str,
+    metadata_max_bytes: u64,
+    nvme_active: bool,
+    post_io_hook: Option<PostIoHook>,
+) -> TieredTestEnv {
     let root = fresh_root(tag);
     let shm_dir = root.join("shm");
     std::fs::create_dir(&shm_dir).unwrap();
@@ -197,6 +206,7 @@ fn pressure_env(tag: &str, metadata_max_bytes: u64, nvme_active: bool) -> Tiered
                 max_disk_bytes: 8 * 1024 * 1024,
                 class_weights: [100, 0, 0],
                 direct_io: false,
+                post_io_hook,
                 ..NvmeConfig::default()
             },
             mgr.boot_epoch_id(),
@@ -346,7 +356,9 @@ fn retained_radix_snapshot_and_entry_keep_their_metadata_charged() {
     let scope = compute_v1_radix_scope_key(&key);
     commit_pressure_block(&env, &key, 1, 1);
     let initial = env.orch.metrics_snapshot().kv_metadata_bytes;
-    let snapshot = env.orch.radix_lookup_ready_prefix(scope, 1, &key.tokens, 2);
+    let snapshot = env
+        .orch
+        .radix_lookup_ready_prefix("default", scope, 1, &key.tokens, 2);
     let retained_entry = Arc::clone(&snapshot.manifests[0].entries[0]);
     commit_pressure_block(&env, &key, 3, 1);
 
@@ -1092,12 +1104,12 @@ fn full_nvme_class_of_internal_radix_nodes_with_ram_descendants_evicts_cleanly()
 
     // Both divergent siblings resolve cleanly in `radix_lookup_ready_prefix`!
     assert_eq!(
-        orch.radix_lookup_ready_prefix(scope, 1, &[1, 2, 3, 4, 5, 6], 2)
+        orch.radix_lookup_ready_prefix("default", scope, 1, &[1, 2, 3, 4, 5, 6], 2)
             .matched_tokens,
         6
     );
     assert_eq!(
-        orch.radix_lookup_ready_prefix(scope, 1, &[1, 2, 3, 4, 5, 99], 2)
+        orch.radix_lookup_ready_prefix("default", scope, 1, &[1, 2, 3, 4, 5, 99], 2)
             .matched_tokens,
         6
     );
@@ -1123,7 +1135,7 @@ fn full_nvme_class_of_internal_radix_nodes_with_ram_descendants_evicts_cleanly()
 
     // Prefix lookup MUST stop at `0` because `root` is no longer in RAM (even though `leaf_a` is in RAM!).
     assert_eq!(
-        orch.radix_lookup_ready_prefix(scope, 1, &[1, 2, 3, 4, 5, 6], 2)
+        orch.radix_lookup_ready_prefix("default", scope, 1, &[1, 2, 3, 4, 5, 6], 2)
             .matched_tokens,
         0
     );
@@ -1188,7 +1200,7 @@ fn full_nvme_class_of_internal_radix_nodes_with_ram_descendants_evicts_cleanly()
         op += 1;
     }
     assert_eq!(
-        orch.radix_lookup_ready_prefix(scope, 1, &[1, 2, 3, 4, 5, 99], 2)
+        orch.radix_lookup_ready_prefix("default", scope, 1, &[1, 2, 3, 4, 5, 99], 2)
             .matched_tokens,
         6
     );
@@ -1694,8 +1706,452 @@ fn concurrent_parent_child_commits_and_multimodal_scope_isolation() {
         next_child_op = th_c.join().unwrap();
 
         let query = [base_tok, base_tok + 1, base_tok + 2, base_tok + 3];
-        let matched = orch.radix_lookup_ready_prefix(scope, 1, &query, 2);
+        let matched = orch.radix_lookup_ready_prefix("default", scope, 1, &query, 2);
         assert_eq!(matched.matched_tokens, 4);
         assert_eq!(matched.digests, vec![d0, d1]);
     }
+}
+
+#[test]
+fn namespace_invalidation_during_spill_and_promote_drains_old_slots() {
+    use std::sync::mpsc::sync_channel;
+
+    let paused = Arc::new(AtomicBool::new(true));
+    let (entered, started) = sync_channel(1);
+    let (resume, proceed) = sync_channel(1);
+    let proceed = parking_lot::Mutex::new(proceed);
+    let hook: PostIoHook = {
+        let paused = Arc::clone(&paused);
+        Arc::new(move |_| {
+            if paused.swap(false, Ordering::AcqRel) {
+                entered.send(()).unwrap();
+                proceed.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        })
+    };
+    let env = pressure_env_with_hook("ns-tier-cutover", 1024 * 1024, true, Some(hook));
+    let orch = &env.orch;
+    let p = peer(911);
+    let arena = env._mgr.arena(0).unwrap();
+    let capacity = arena.allocator.lock().free_slots();
+    let nvme = env._nvme.as_ref().unwrap();
+    let boot = orch.kv_namespace_info("default").unwrap().boot_token;
+
+    let old = make_v1_key(0, [0; 32], vec![1, 2], 1);
+    let old_digest = commit_pressure_block(&env, &old, 1, 1);
+    assert_eq!(orch.submit_spills_for_class(KvSlabClass::Kv64KB, 1), 1);
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    orch.kv_namespace_invalidate(p, "default", &boot, 1, "mid-spill")
+        .unwrap();
+    assert_eq!(
+        orch.kv_status("default", &[old_digest]).unwrap(),
+        [KvBlockTierStatus::Miss]
+    );
+    assert_eq!(arena.allocator.lock().free_slots(), capacity - 1);
+    resume.send(()).unwrap();
+    wait_until(Duration::from_secs(3), || {
+        arena.allocator.lock().free_slots() == capacity
+    });
+    assert_eq!(orch.metrics_snapshot().kv_tier3_blocks, 0);
+
+    // Rewarm the exact same key, spill it, then cut over while promotion
+    // owns both a source slot in the old NVMe epoch and a RAM destination.
+    assert_eq!(commit_pressure_block(&env, &old, 3, 1), old_digest);
+    assert_eq!(orch.submit_spills_for_class(KvSlabClass::Kv64KB, 1), 1);
+    wait_until(Duration::from_secs(3), || {
+        orch.kv_status("default", &[old_digest]).unwrap() == [KvBlockTierStatus::Nvme]
+    });
+    paused.store(true, Ordering::Release);
+    assert_eq!(
+        orch.kv_prefetch(p, "pressure", "default", &[old_digest])
+            .unwrap()
+            .queued,
+        1
+    );
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let old_epoch = nvme.active_epoch().unwrap().backend_gen;
+    assert!(nvme.trip_circuit_breaker());
+    orch.kv_namespace_invalidate(p, "default", &boot, 2, "mid-promote")
+        .unwrap();
+    assert_eq!(
+        orch.kv_status("default", &[old_digest]).unwrap(),
+        [KvBlockTierStatus::Miss]
+    );
+    assert_eq!(arena.allocator.lock().free_slots(), capacity - 1);
+    resume.send(()).unwrap();
+    wait_until(Duration::from_secs(3), || {
+        arena.allocator.lock().free_slots() == capacity
+            && nvme.metrics_snapshot().kv_nvme_draining_disk_bytes == 0
+    });
+    assert!(orch.kv_admin_nvme_reopen().unwrap() > old_epoch);
+    assert_eq!(orch.kv_namespace_info("default").unwrap().generation, 3);
+    assert_eq!(orch.metrics_snapshot().kv_tier3_blocks, 0);
+    assert_eq!(orch.metrics_snapshot().kv_tier2_blocks, 0);
+    assert_eq!(orch.metrics_snapshot().kv_active_leases, 0);
+}
+
+#[test]
+fn namespace_retirement_leaves_foreign_ram_and_nvme_warm() {
+    let env = pressure_env("ns-tier-isolation", 1024 * 1024, true);
+    let orch = &env.orch;
+    let a = peer(911);
+    let b = peer(912);
+    let arena = env._mgr.arena(0).unwrap();
+    let total = arena.allocator.lock().free_slots();
+    orch.kv_hello(b, 1, "foreign", "foreign").unwrap();
+
+    let mut foreign = make_v2_key("foreign-page");
+    foreign.namespace = "foreign".into();
+    let other_digest = foreign.digest().unwrap();
+    let slots = orch.kv_alloc(b, "foreign", 1, "foreign", 0, 1).unwrap();
+    let group = write_group_slot(
+        &env._mgr,
+        &slots[0],
+        other_digest,
+        0,
+        1,
+        1,
+        KvLayout::SglangHiCache,
+        7,
+    )
+    .0;
+    orch.kv_commit(
+        b,
+        "foreign",
+        2,
+        "foreign",
+        2,
+        other_digest,
+        1,
+        &foreign.encode_canonical().unwrap(),
+        &[group],
+    )
+    .unwrap();
+    assert_eq!(orch.submit_spills_for_class(KvSlabClass::Kv64KB, 1), 1);
+    wait_until(Duration::from_secs(3), || {
+        orch.kv_status("foreign", &[other_digest]).unwrap() == [KvBlockTierStatus::Nvme]
+    });
+
+    let target = make_v1_key(0, [0; 32], vec![5, 6], 1);
+    let disk = commit_pressure_block(&env, &target, 1, 1);
+    assert_eq!(orch.submit_spills_for_class(KvSlabClass::Kv64KB, 1), 1);
+    wait_until(Duration::from_secs(3), || {
+        orch.kv_status("default", &[disk]).unwrap() == [KvBlockTierStatus::Nvme]
+    });
+    let ram = commit_pressure_block(&env, &make_v1_key(0, [0; 32], vec![8, 9], 1), 3, 1);
+    let info = orch.kv_namespace_info("default").unwrap();
+    assert_eq!(info.manifest_count, 2);
+    orch.kv_namespace_invalidate(a, "default", &info.boot_token, 1, "isolate")
+        .unwrap();
+    assert_eq!(
+        orch.kv_status("default", &[disk, ram]).unwrap(),
+        [KvBlockTierStatus::Miss; 2]
+    );
+    assert_eq!(
+        orch.kv_status("foreign", &[other_digest]).unwrap(),
+        [KvBlockTierStatus::Nvme]
+    );
+    assert_eq!(commit_pressure_block(&env, &target, 5, 1), disk);
+    wait_until(Duration::from_secs(3), || {
+        let metrics = orch.metrics_snapshot();
+        metrics.kv_tier3_blocks == 1 && arena.allocator.lock().free_slots() == total - 1
+    });
+    assert_eq!(
+        orch.kv_status("default", &[disk, ram]).unwrap(),
+        [KvBlockTierStatus::Ram, KvBlockTierStatus::Miss]
+    );
+    assert_eq!(
+        orch.kv_status("foreign", &[other_digest]).unwrap(),
+        [KvBlockTierStatus::Nvme]
+    );
+    assert_eq!(orch.kv_namespace_info("foreign").unwrap().manifest_count, 1);
+}
+
+#[test]
+fn seeded_namespace_model_matches_visibility_lease_lifetime_and_tier_changes() {
+    let env = pressure_env("ns-model", 1024 * 1024, true);
+    let orch = &env.orch;
+    let worker = peer(911);
+    let nvme = env._nvme.as_ref().unwrap();
+    let arena = env._mgr.arena(0).unwrap();
+    let total = arena.allocator.lock().free_slots();
+    let key = make_v1_key(0, [0; 32], vec![1, 2], 1);
+    let digest = key.digest().unwrap();
+    let meta = key.encode_canonical().unwrap();
+    let boot = orch.kv_namespace_info("default").unwrap().boot_token;
+
+    let mut generation = 1;
+    let mut visible = KvBlockTierStatus::Miss;
+    let mut write = None;
+    let mut read: Option<kachedb_kv::ReadGroupLeaseReply> = None;
+
+    for seed in [0x4056, 0xCA5E, 0xD1CE] {
+        let mut rng: u64 = seed;
+        for step in 0..180 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let event = (rng >> 32) % 7;
+            let op = seed * 1000 + step * 2;
+            let trace =
+                format!("seed {seed:#x}, step {step}, event {event}, generation {generation}");
+            match event {
+                0 if write.is_none() => {
+                    let alloc = orch
+                        .kv_alloc(worker, "pressure", op, "default", 0, 1)
+                        .unwrap();
+                    let spec = write_group_slot(
+                        &env._mgr,
+                        &alloc[0],
+                        digest,
+                        0,
+                        1,
+                        1,
+                        KvLayout::VllmV1,
+                        step as u8,
+                    )
+                    .0;
+                    write = Some((generation, spec));
+                }
+                1 if write.is_some() => {
+                    let (issued, spec) = write.take().unwrap();
+                    let result = orch.kv_commit(
+                        worker,
+                        "pressure",
+                        op,
+                        "default",
+                        1,
+                        digest,
+                        1,
+                        &meta,
+                        &[spec],
+                    );
+                    if issued == generation {
+                        assert!(result.is_ok(), "{trace}: {result:?}");
+                        visible = KvBlockTierStatus::Ram;
+                    } else {
+                        assert_eq!(result, Err(KvError::NamespaceChanged), "{trace}");
+                        assert_eq!(
+                            orch.kv_abort(
+                                worker,
+                                "pressure",
+                                "default",
+                                true,
+                                &[spec.write_lease_id]
+                            ),
+                            Ok(1),
+                            "{trace}"
+                        );
+                    }
+                }
+                2 if read.is_none() => {
+                    let lease = orch
+                        .kv_lease(worker, "pressure", op, "default", 1, [0; 32], 0, &[digest])
+                        .unwrap();
+                    assert_eq!(
+                        lease.contiguous_ready_blocks,
+                        usize::from(visible == KvBlockTierStatus::Ram),
+                        "{trace}"
+                    );
+                    read = lease.blocks.first().map(|block| block.groups[0].clone());
+                }
+                2 => {
+                    let lease = read.take().unwrap();
+                    assert_eq!(
+                        orch.kv_release(worker, "pressure", "default", &[lease.read_lease_id]),
+                        Ok(1),
+                        "{trace}"
+                    );
+                }
+                3 => {
+                    let result = orch
+                        .kv_namespace_invalidate(
+                            worker,
+                            "default",
+                            &boot,
+                            generation,
+                            "seeded-cutoff",
+                        )
+                        .unwrap();
+                    generation += 1;
+                    assert_eq!(result.new_generation, generation, "{trace}");
+                    visible = KvBlockTierStatus::Miss;
+                }
+                4 if visible == KvBlockTierStatus::Ram => {
+                    if orch.submit_spills_for_class(KvSlabClass::Kv64KB, 1) != 0 {
+                        visible = KvBlockTierStatus::Nvme;
+                        wait_until(Duration::from_secs(3), || {
+                            orch.kv_status("default", &[digest]).unwrap() == [visible]
+                        });
+                    }
+                }
+                5 if visible == KvBlockTierStatus::Nvme => {
+                    assert_eq!(
+                        orch.kv_prefetch(worker, "pressure", "default", &[digest])
+                            .unwrap()
+                            .queued,
+                        1,
+                        "{trace}"
+                    );
+                    visible = KvBlockTierStatus::Ram;
+                    wait_until(Duration::from_secs(3), || {
+                        orch.kv_status("default", &[digest]).unwrap() == [visible]
+                    });
+                }
+                6 if step % 12 == 0 => {
+                    assert!(nvme.trip_circuit_breaker(), "{trace}");
+                    if visible == KvBlockTierStatus::Nvme {
+                        visible = KvBlockTierStatus::Miss;
+                    }
+                    wait_until(Duration::from_secs(3), || {
+                        nvme.metrics_snapshot().kv_nvme_draining_disk_bytes == 0
+                    });
+                    orch.kv_admin_nvme_reopen().unwrap();
+                }
+                _ => {}
+            }
+            assert_eq!(
+                orch.kv_status("default", &[digest]).unwrap(),
+                [visible],
+                "{trace}"
+            );
+            assert_eq!(
+                orch.kv_namespace_info("default").unwrap().generation,
+                generation,
+                "{trace}"
+            );
+            assert_eq!(
+                orch.metrics_snapshot().kv_active_leases,
+                u64::from(read.is_some()) + u64::from(write.is_some()),
+                "{trace}"
+            );
+            if let Some(hold) = &read {
+                // SAFETY: The retained read lease still pins this slot.
+                let header = unsafe {
+                    env._mgr
+                        .verify_slot_kvb1(hold.arena_id, hold.slot_idx, hold.generation)
+                }
+                .unwrap();
+                assert_eq!(header.crc32, hold.crc32, "{trace}");
+            }
+        }
+    }
+
+    if let Some(hold) = read {
+        assert_eq!(
+            orch.kv_release(worker, "pressure", "default", &[hold.read_lease_id]),
+            Ok(1)
+        );
+    }
+    if let Some((_, spec)) = write {
+        assert_eq!(
+            orch.kv_abort(worker, "pressure", "default", true, &[spec.write_lease_id]),
+            Ok(1)
+        );
+    }
+    orch.kv_namespace_invalidate(worker, "default", &boot, generation, "final-cutoff")
+        .unwrap();
+    wait_until(Duration::from_secs(3), || {
+        arena.allocator.lock().free_slots() == total && orch.metrics_snapshot().kv_tier3_blocks == 0
+    });
+    assert_eq!(orch.metrics_snapshot().kv_active_leases, 0);
+}
+
+#[test]
+fn spill_pressure_reclaims_retired_ram_before_spilling_foreign_blocks() {
+    let root = fresh_root("ns-spill-priority");
+    let shm_dir = root.join("shm");
+    std::fs::create_dir(&shm_dir).unwrap();
+    let mgr = Arc::new(
+        KvShmArenaManager::create(KvShmArenaConfig {
+            instance_id: "ns-spill-priority".into(),
+            shm_dir,
+            ram_max_mb: 4,
+            class_weights: [25, 75, 0],
+            high_watermark: 95,
+            low_watermark: 85,
+            promotion_reserve_pct: 10,
+            nvme_active: true,
+        })
+        .unwrap(),
+    );
+    let nvme = Arc::new(NvmeStore::open(
+        NvmeConfig {
+            nvme_dir: root.join("nvme"),
+            max_disk_bytes: 16 * 1024 * 1024,
+            class_weights: [25, 75, 0],
+            direct_io: false,
+            ..NvmeConfig::default()
+        },
+        mgr.boot_epoch_id(),
+    ));
+    let orch = Arc::new(KvCacheOrchestrator::new_with_nvme(
+        Arc::clone(&mgr),
+        Some(Arc::clone(&nvme)),
+        KvOrchestratorConfig::default(),
+    ));
+    let _env = TieredTestEnv {
+        root,
+        _mgr: Arc::clone(&mgr),
+        _nvme: Some(nvme),
+        orch: Arc::clone(&orch),
+    };
+
+    let worker = peer(911);
+    orch.kv_hello(worker, 1, "target", "default").unwrap();
+    orch.kv_hello(worker, 1, "foreign", "foreign").unwrap();
+    let mut foreign = make_v1_key(0, [0; 32], vec![5, 6], 1);
+    foreign.namespace = "foreign".into();
+    let first = make_v1_key(0, [0; 32], vec![1, 2], 1);
+    let second = make_v1_key(0, [0; 32], vec![3, 4], 1);
+    let publish = |session, class, op, key: &LogicalBlockKey| {
+        let digest = key.digest().unwrap();
+        let slot = orch
+            .kv_alloc(worker, session, op, &key.namespace, class, 1)
+            .unwrap();
+        let group = write_group_slot(&mgr, &slot[0], digest, 0, 1, 1, KvLayout::VllmV1, 7).0;
+        orch.kv_commit(
+            worker,
+            session,
+            op + 1,
+            &key.namespace,
+            1,
+            digest,
+            1,
+            &key.encode_canonical().unwrap(),
+            &[group],
+        )
+        .unwrap();
+        digest
+    };
+    publish("target", 0, 1, &first);
+    publish("target", 1, 3, &second);
+    let foreign_digest = publish("foreign", 1, 1, &foreign);
+    let ns = orch.kv_namespace_info("default").unwrap();
+    let prefix = orch.radix_lookup_ready_prefix(
+        "default",
+        compute_v1_radix_scope_key(&first),
+        first.engine_scheme as u8,
+        &[1, 2],
+        2,
+    );
+    let first_entry = &prefix.manifests[0].entries[0];
+    // Pause background retirement in a different class from the one under pressure.
+    let pause = first_entry.state.lock();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                orch.kv_namespace_invalidate(worker, "default", &ns.boot_token, 1, "priority")
+                    .unwrap()
+            })
+            .join()
+            .unwrap();
+    });
+    let arena = mgr.arena_by_class(KvSlabClass::Kv256KB).unwrap();
+    let before = arena.allocator.lock().free_slots();
+    assert_eq!(orch.submit_spills_for_class(KvSlabClass::Kv256KB, 1), 0);
+    assert_eq!(arena.allocator.lock().free_slots(), before + 1);
+    assert_eq!(
+        orch.kv_status("foreign", &[foreign_digest]).unwrap(),
+        [KvBlockTierStatus::Ram]
+    );
+    drop(pause);
 }

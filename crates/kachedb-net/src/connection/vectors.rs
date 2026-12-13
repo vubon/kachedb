@@ -15,6 +15,28 @@ pub fn handle_vectors(
     vectors: &VectorIndexRegistry,
     now_sec: u32,
 ) -> Result<bool, NetError> {
+    handle_vectors_with_ttl_origin(cmd, write_buf, vectors, now_sec, now_sec)
+}
+
+/// Replays vector writes whose TTL fields carry absolute deadlines, using the
+/// recorded evaluation time to reclaim expired flat-index slots.
+pub fn replay_vector_write(
+    cmd: Command<'_>,
+    write_buf: &mut Vec<u8>,
+    vectors: &VectorIndexRegistry,
+    now_sec: u32,
+) -> Result<bool, NetError> {
+    handle_vectors_with_ttl_origin(cmd, write_buf, vectors, now_sec, 0)
+}
+
+fn handle_vectors_with_ttl_origin(
+    cmd: Command<'_>,
+    write_buf: &mut Vec<u8>,
+    vectors: &VectorIndexRegistry,
+    now_sec: u32,
+    ttl_origin: u32,
+) -> Result<bool, NetError> {
+    let deadline = |ttl: Option<u32>| ttl.map_or(0, |ttl| ttl_origin.saturating_add(ttl));
     match cmd {
         Command::VAdd {
             index,
@@ -49,11 +71,21 @@ pub fn handle_vectors(
                 .collect();
 
             let inserted = if let Some(hnsw) = vectors.get_hnsw(index) {
-                hnsw.insert(id, &floats, payload, ttl_sec, now_sec)
+                if tag_mask != 0 {
+                    encode_error(write_buf, "ERR HNSW indexes do not support TAGS");
+                    return Ok(true);
+                }
+                hnsw.insert(id, &floats, payload, ttl_sec, ttl_origin)
             } else {
-                vectors
-                    .get_or_create(index)
-                    .insert(id, &floats, payload, ttl_sec, now_sec, tag_mask, parent_key)
+                vectors.get_or_create(index).insert_with_deadline(
+                    id,
+                    &floats,
+                    payload,
+                    deadline(ttl_sec),
+                    now_sec,
+                    tag_mask,
+                    parent_key,
+                )
             };
             match inserted {
                 Ok(()) => encode_integer(write_buf, 1),
@@ -82,6 +114,10 @@ pub fn handle_vectors(
                 .collect();
 
             if let Some(hnsw) = vectors.get_hnsw(index) {
+                if filter_mask != 0 {
+                    encode_error(write_buf, "ERR HNSW indexes do not support FILTER");
+                    return Ok(true);
+                }
                 match hnsw.search(&query_floats, top_k, None, threshold, now_sec) {
                     Ok(results) => {
                         encode_array_header(write_buf, results.len());
@@ -153,7 +189,7 @@ pub fn handle_vectors(
                             .collect();
 
                         if hnsw
-                            .insert(item.id, &floats, item.payload, item.ttl_sec, now_sec)
+                            .insert(item.id, &floats, item.payload, item.ttl_sec, ttl_origin)
                             .is_ok()
                         {
                             inserted_count += 1;
@@ -174,11 +210,11 @@ pub fn handle_vectors(
                             .collect();
 
                         if vec_idx
-                            .insert(
+                            .insert_with_deadline(
                                 item.id,
                                 &floats,
                                 item.payload,
-                                item.ttl_sec,
+                                deadline(item.ttl_sec),
                                 now_sec,
                                 0,
                                 None,

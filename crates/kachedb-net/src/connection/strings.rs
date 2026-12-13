@@ -49,7 +49,7 @@ fn store_string(
     hash: u64,
     key: &[u8],
     value: &[u8],
-    expires: u32,
+    expires: u64,
     wheel: Option<&mut HashedTimingWheel>,
 ) -> Result<(), &'static str> {
     let block = prepare_string(pool, hash, value)?;
@@ -133,7 +133,7 @@ fn execute_arithmetic(
     write_buf: &mut Vec<u8>,
     table: &ShardedSwissTable,
     pool: &mut impl SlotAllocator,
-    now: u32,
+    now: u64,
     wheel: Option<&mut HashedTimingWheel>,
 ) {
     let hash = hash_key(key);
@@ -149,7 +149,7 @@ fn execute_arithmetic(
                 .ok()
                 .and_then(|text| text.parse::<i64>().ok())
                 .ok_or(INTEGER_ERROR)?;
-            (number, entry.expire_at_secs)
+            (number, entry.expires_at_ms)
         } else {
             (0, 0)
         };
@@ -181,7 +181,7 @@ pub fn handle_strings(
     write_buf: &mut Vec<u8>,
     table: &ShardedSwissTable,
     pool: &mut impl SlotAllocator,
-    now_sec: u32,
+    now_ms: u64,
     timing_wheel: Option<&mut HashedTimingWheel>,
 ) -> Result<bool, NetError> {
     match cmd {
@@ -189,7 +189,7 @@ pub fn handle_strings(
             let h = hash_key(key);
             // All published entries belong to live pools and are retired under their shard lock.
             let found = unsafe {
-                table.with_read_lock_entry(h, key, now_sec, |entry, value| {
+                table.with_read_lock_entry(h, key, now_ms, |entry, value| {
                     if entry.value_type == VALUE_TYPE_STRING {
                         encode_bulk_string(write_buf, value);
                     } else {
@@ -203,10 +203,7 @@ pub fn handle_strings(
         }
         Command::Set { key, value, ttl_ms } => {
             let hash = hash_key(key);
-            let expires = ttl_ms.map_or(0, |ms| {
-                let seconds = u32::try_from((ms / 1000).max(1)).unwrap_or(u32::MAX);
-                now_sec.saturating_add(seconds)
-            });
+            let expires = ttl_ms.map_or(0, |ms| now_ms.saturating_add(ms));
             let result = table.with_shard_mut(hash, |shard| {
                 store_string(shard, pool, hash, key, value, expires, timing_wheel)
             });
@@ -223,7 +220,7 @@ pub fn handle_strings(
                 keys.into_iter().map(|key| (hash_key(key), key)).collect();
             // Payloads are retired under their shard locks. This callback only copies bytes.
             unsafe {
-                table.with_read_lock_entries(&hashed_keys, now_sec, |payload| match payload {
+                table.with_read_lock_entries(&hashed_keys, now_ms, |payload| match payload {
                     Some((entry, value)) if entry.value_type == VALUE_TYPE_STRING => {
                         encode_bulk_string(write_buf, value);
                     }
@@ -250,7 +247,7 @@ pub fn handle_strings(
             let mut count = 0i64;
             for key in keys {
                 let h = hash_key(key);
-                if table.lookup_key_checked(h, key, now_sec).is_some() {
+                if table.lookup_key_checked(h, key, now_ms).is_some() {
                     count += 1;
                 }
             }
@@ -263,7 +260,7 @@ pub fn handle_strings(
                 write_buf,
                 table,
                 pool,
-                now_sec,
+                now_ms,
                 timing_wheel,
             );
         }
@@ -274,7 +271,7 @@ pub fn handle_strings(
                 write_buf,
                 table,
                 pool,
-                now_sec,
+                now_ms,
                 timing_wheel,
             );
         }
@@ -285,7 +282,7 @@ pub fn handle_strings(
                 write_buf,
                 table,
                 pool,
-                now_sec,
+                now_ms,
                 timing_wheel,
             );
         }
@@ -296,7 +293,7 @@ pub fn handle_strings(
                 write_buf,
                 table,
                 pool,
-                now_sec,
+                now_ms,
                 timing_wheel,
             );
         }
@@ -304,7 +301,7 @@ pub fn handle_strings(
             let hash = hash_key(key);
             let result = table.with_shard_mut(hash, |shard| {
                 let (existing, expires) = if let Some(entry) =
-                    shard.lookup_key_checked(hash, key, now_sec)
+                    shard.lookup_key_checked(hash, key, now_ms)
                 {
                     if entry.value_type != VALUE_TYPE_STRING {
                         return Err(WRONG_TYPE);
@@ -313,7 +310,7 @@ pub fn handle_strings(
                     let ptr = unsafe { resolve_slot_ptr(entry.slab_block_id) }.ok_or(SLOT_ERROR)?;
                     let bytes =
                         unsafe { std::slice::from_raw_parts(ptr, entry.value_len as usize) };
-                    (bytes, entry.expire_at_secs)
+                    (bytes, entry.expires_at_ms)
                 } else {
                     (&[][..], 0)
                 };
@@ -334,7 +331,7 @@ pub fn handle_strings(
         }
         Command::Strlen { key } => {
             let h = hash_key(key);
-            if let Some(entry) = table.lookup_key_checked(h, key, now_sec) {
+            if let Some(entry) = table.lookup_key_checked(h, key, now_ms) {
                 encode_integer(write_buf, entry.value_len as i64);
             } else {
                 encode_integer(write_buf, 0);

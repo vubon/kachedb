@@ -785,6 +785,36 @@ fn test_hnsw_vindex_command_flow() {
     assert!(resp_str.contains("doc1_payload"));
     conn.write_buf.clear();
 
+    for (command, expected) in [
+        (
+            Command::VAdd {
+                index: b"hnsw_kb",
+                id: b"tagged",
+                dim: 3,
+                vector_bytes: &v1_bytes,
+                payload: None,
+                ttl_sec: None,
+                tag_mask: 1,
+                parent_key: None,
+            },
+            b"-ERR HNSW indexes do not support TAGS\r\n".as_slice(),
+        ),
+        (
+            Command::VSearch {
+                index: b"hnsw_kb",
+                query_bytes: &v1_bytes,
+                top_k: 1,
+                threshold: 0.8,
+                filter_mask: 1,
+            },
+            b"-ERR HNSW indexes do not support FILTER\r\n".as_slice(),
+        ),
+    ] {
+        Connection::execute_command(command, &mut conn.write_buf, &table, &mut pool).unwrap();
+        assert_eq!(conn.write_buf, expected);
+        conn.write_buf.clear();
+    }
+
     // 4. VINDEX INFO hnsw_kb
     Connection::execute_command(
         Command::VIndexInfo { name: b"hnsw_kb" },
@@ -2113,8 +2143,8 @@ fn oversized_mset_value_leaves_old_keys_and_ttl_unchanged() {
     );
     assert_eq!(table.len(), 1);
     assert_eq!(
-        table.get_key_ttl(kachedb_hash::hash_key(b"existing"), b"existing", 100),
-        60
+        table.get_key_ttl(kachedb_hash::hash_key(b"existing"), b"existing", 100_000),
+        60_000
     );
     assert_eq!(pool.total_allocated_bytes(), before);
     output.clear();
@@ -2377,4 +2407,90 @@ fn read_and_feed_close_an_unterminated_frame_at_the_input_limit() {
         conn.process_incoming(&table, &mut pool),
         Err(NetError::BufferOverflow)
     ));
+}
+
+#[test]
+fn millisecond_deadlines_remain_exact_through_string_and_expiry_commands() {
+    let table = ShardedSwissTable::new();
+    let mut pool = SlabPool::new(0, 4 * 1024 * 1024).unwrap();
+    let vectors = VectorIndexRegistry::new();
+    let key = b"expires";
+    let mut at = |now_ms, command| {
+        let mut output = Vec::new();
+        Connection::execute_command_at_ms(
+            command,
+            &mut output,
+            &table,
+            &mut pool,
+            now_ms,
+            &vectors,
+            None,
+            None,
+        )
+        .unwrap();
+        output
+    };
+    assert_eq!(
+        at(
+            100_001,
+            Command::Set {
+                key,
+                value: b"1",
+                ttl_ms: Some(1750)
+            }
+        ),
+        b"+OK\r\n"
+    );
+    assert_eq!(at(100_001, Command::PTtl { key }), b":1750\r\n");
+    assert_eq!(at(101_749, Command::Incr { key }), b":2\r\n");
+    assert_eq!(at(101_750, Command::PTtl { key }), b":1\r\n");
+    assert_eq!(at(101_751, Command::Get { key }), b"$-1\r\n");
+
+    assert_eq!(
+        at(
+            102_001,
+            Command::Set {
+                key,
+                value: b"old",
+                ttl_ms: None
+            }
+        ),
+        b"+OK\r\n"
+    );
+    assert_eq!(
+        at(
+            102_001,
+            Command::PExpireAt {
+                key,
+                timestamp_ms: 102_250
+            }
+        ),
+        b":1\r\n"
+    );
+    assert_eq!(at(102_249, Command::Get { key }), b"$3\r\nold\r\n");
+    assert_eq!(at(102_250, Command::Get { key }), b"$-1\r\n");
+
+    assert_eq!(
+        at(
+            103_987,
+            Command::Set {
+                key,
+                value: b"x",
+                ttl_ms: None
+            }
+        ),
+        b"+OK\r\n"
+    );
+    assert_eq!(
+        at(
+            103_987,
+            Command::PExpire {
+                key,
+                milliseconds: 20
+            }
+        ),
+        b":1\r\n"
+    );
+    assert_eq!(at(104_006, Command::PTtl { key }), b":1\r\n");
+    assert_eq!(at(104_007, Command::PTtl { key }), b":-2\r\n");
 }

@@ -102,6 +102,9 @@ VSEARCH_BATCH <index> <q1_bytes> <q2_bytes> ... [TOPK <k>] [THRESHOLD <min_simil
 ### `VINDEX CREATE`, `VINDEX INFO` & `VINDEX DROP`
 Lifecycle management for named HNSW vector index topologies.
 
+Use a flat index for tag masks and filtered searches. HNSW returns an error for nonzero
+`TAGS` on `VADD` and nonzero `FILTER` on `VSEARCH`.
+
 #### Syntax
 ```text
 VINDEX CREATE <name> DIM <dim> [M <m>] [EF_CONSTRUCTION <ef_c>] [EF_SEARCH <ef_s>] [METRIC <COSINE|L2|IP>] [QUANTIZATION <NONE|SQ8>]

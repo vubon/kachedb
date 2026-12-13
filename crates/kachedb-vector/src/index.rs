@@ -5,6 +5,7 @@
 
 use ahash::AHashMap;
 use parking_lot::RwLock;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::error::VectorError;
@@ -53,12 +54,60 @@ pub struct VectorIndexStats {
     pub memory_bytes: usize,
 }
 
+#[derive(Default)]
+struct VectorSlots {
+    entries: Vec<Option<VectorEntry>>,
+    key_map: AHashMap<Vec<u8>, usize>,
+    expirations: BTreeSet<(u32, usize)>,
+    free: BTreeSet<usize>,
+}
+
+impl VectorSlots {
+    fn remove_at(&mut self, index: usize) {
+        if let Some(entry) = self.entries[index].take() {
+            self.key_map.remove(&entry.key);
+            self.expirations.remove(&(entry.expire_at_secs, index));
+            self.free.insert(index);
+        }
+    }
+
+    fn reclaim_due(&mut self, now_sec: u32) {
+        while let Some(&(deadline, index)) = self.expirations.first() {
+            if deadline > now_sec {
+                break;
+            }
+            self.remove_at(index);
+        }
+    }
+
+    fn insert(&mut self, entry: VectorEntry) {
+        if let Some(&index) = self.key_map.get(&entry.key) {
+            self.remove_at(index);
+            self.free.remove(&index);
+            self.write_at(index, entry);
+        } else {
+            let index = self.free.pop_first().unwrap_or(self.entries.len());
+            if index == self.entries.len() {
+                self.entries.push(None);
+            }
+            self.write_at(index, entry);
+        }
+    }
+
+    fn write_at(&mut self, index: usize, entry: VectorEntry) {
+        if entry.expire_at_secs != 0 {
+            self.expirations.insert((entry.expire_at_secs, index));
+        }
+        self.key_map.insert(entry.key.clone(), index);
+        self.entries[index] = Some(entry);
+    }
+}
+
 /// In-memory contiguous vector index with SIMD search acceleration.
 pub struct VectorIndex {
     pub name: String,
     dimension: RwLock<Option<usize>>,
-    entries: RwLock<Vec<Option<VectorEntry>>>,
-    key_map: RwLock<AHashMap<Vec<u8>, usize>>,
+    slots: RwLock<VectorSlots>,
 }
 
 impl VectorIndex {
@@ -67,8 +116,7 @@ impl VectorIndex {
         Self {
             name: name.into(),
             dimension: RwLock::new(None),
-            entries: RwLock::new(Vec::new()),
-            key_map: RwLock::new(AHashMap::new()),
+            slots: RwLock::default(),
         }
     }
 
@@ -77,8 +125,7 @@ impl VectorIndex {
         Self {
             name: name.into(),
             dimension: RwLock::new(Some(dim)),
-            entries: RwLock::new(Vec::new()),
-            key_map: RwLock::new(AHashMap::new()),
+            slots: RwLock::default(),
         }
     }
 
@@ -93,6 +140,31 @@ impl VectorIndex {
         vector: &[f32],
         payload: Option<&[u8]>,
         ttl_sec: Option<u32>,
+        now_sec: u32,
+        tag_mask: u64,
+        parent_key: Option<&[u8]>,
+    ) -> Result<(), VectorError> {
+        let expire_at_secs = ttl_sec.map_or(0, |ttl| now_sec.saturating_add(ttl));
+        self.insert_with_deadline(
+            key,
+            vector,
+            payload,
+            expire_at_secs,
+            now_sec,
+            tag_mask,
+            parent_key,
+        )
+    }
+
+    /// Inserts with an absolute deadline (zero means persistent). `now_sec`
+    /// still controls reclamation, including when replaying persisted writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_deadline(
+        &self,
+        key: &[u8],
+        vector: &[f32],
+        payload: Option<&[u8]>,
+        expire_at_secs: u32,
         now_sec: u32,
         tag_mask: u64,
         parent_key: Option<&[u8]>,
@@ -131,8 +203,6 @@ impl VectorIndex {
         let mut normalized_vec = vector.to_vec();
         l2_normalize(&mut normalized_vec);
 
-        let expire_at_secs = ttl_sec.map_or(0, |ttl| now_sec.saturating_add(ttl));
-
         let new_entry = VectorEntry {
             key: key.to_vec(),
             vector: normalized_vec,
@@ -142,32 +212,9 @@ impl VectorIndex {
             parent_key: parent_key.map(|pk| pk.to_vec()),
         };
 
-        let mut key_map = self.key_map.write();
-        let mut entries = self.entries.write();
-
-        if let Some(&idx) = key_map.get(key) {
-            // Update existing entry
-            entries[idx] = Some(new_entry);
-        } else {
-            // Try to find a dead/tombstoned slot first
-            let mut inserted_idx = None;
-            for (i, slot) in entries.iter_mut().enumerate() {
-                if slot.is_none() {
-                    *slot = Some(new_entry.clone());
-                    inserted_idx = Some(i);
-                    break;
-                }
-            }
-
-            let idx = match inserted_idx {
-                Some(i) => i,
-                None => {
-                    entries.push(Some(new_entry));
-                    entries.len() - 1
-                }
-            };
-            key_map.insert(key.to_vec(), idx);
-        }
+        let mut slots = self.slots.write();
+        slots.reclaim_due(now_sec);
+        slots.insert(new_entry);
 
         Ok(())
     }
@@ -213,10 +260,10 @@ impl VectorIndex {
         let mut norm_query = query_vector.to_vec();
         l2_normalize(&mut norm_query);
 
-        let entries = self.entries.read();
+        let slots = self.slots.read();
         let mut scored: Vec<VectorSearchResult> = Vec::new();
 
-        for slot in entries.iter().flatten() {
+        for slot in slots.entries.iter().flatten() {
             // 1. TTL expiration check
             if slot.expire_at_secs > 0 && now_sec > 0 && now_sec >= slot.expire_at_secs {
                 continue;
@@ -258,28 +305,31 @@ impl VectorIndex {
 
     /// Deletes an entry by key. Returns true if key was found and removed.
     pub fn delete(&self, key: &[u8]) -> bool {
-        let mut key_map = self.key_map.write();
-        let mut entries = self.entries.write();
-
-        #[allow(clippy::collapsible_if)]
-        if let Some(idx) = key_map.remove(key) {
-            if idx < entries.len() {
-                entries[idx] = None;
-                return true;
-            }
+        let mut slots = self.slots.write();
+        if let Some(&index) = slots.key_map.get(key) {
+            slots.remove_at(index);
+            return true;
         }
         false
     }
 
+    /// Reclaims expired payloads without scanning live slots.
+    fn reclaim_expired(&self, now_sec: u32) {
+        let next = self.slots.read().expirations.first().copied();
+        if next.is_some_and(|(deadline, _)| deadline <= now_sec) {
+            self.slots.write().reclaim_due(now_sec);
+        }
+    }
+
     /// Returns index statistics.
     pub fn stats(&self, now_sec: u32) -> VectorIndexStats {
-        let entries = self.entries.read();
+        let slots = self.slots.read();
         let dim = self.dimension.read().unwrap_or(0);
 
         let mut active = 0;
         let mut mem = 0;
 
-        for slot in entries.iter().flatten() {
+        for slot in slots.entries.iter().flatten() {
             if slot.expire_at_secs == 0 || now_sec == 0 || now_sec < slot.expire_at_secs {
                 active += 1;
                 mem += slot.key.len()
@@ -294,7 +344,7 @@ impl VectorIndex {
         VectorIndexStats {
             name: self.name.clone(),
             dimension: dim,
-            total_vectors: entries.len(),
+            total_vectors: slots.entries.len(),
             active_vectors: active,
             memory_bytes: mem,
         }
@@ -303,9 +353,9 @@ impl VectorIndex {
     /// Returns a point-in-time snapshot of active unexpired entries and the index dimension.
     pub fn snapshot_entries(&self, now_sec: u32) -> (Option<usize>, Vec<VectorEntry>) {
         let dim = *self.dimension.read();
-        let entries_guard = self.entries.read();
-        let mut active = Vec::with_capacity(entries_guard.len());
-        for slot in entries_guard.iter().flatten() {
+        let slots = self.slots.read();
+        let mut active = Vec::with_capacity(slots.entries.len());
+        for slot in slots.entries.iter().flatten() {
             if slot.expire_at_secs == 0 || now_sec == 0 || now_sec < slot.expire_at_secs {
                 active.push(slot.clone());
             }
@@ -321,19 +371,7 @@ impl VectorIndex {
         }
         drop(dim_guard);
 
-        let mut key_map = self.key_map.write();
-        let mut entries = self.entries.write();
-
-        if let Some(&idx) = key_map.get(&entry.key)
-            && idx < entries.len()
-        {
-            entries[idx] = Some(entry);
-            return;
-        }
-
-        let new_idx = entries.len();
-        key_map.insert(entry.key.clone(), new_idx);
-        entries.push(Some(entry));
+        self.slots.write().insert(entry);
     }
 }
 
@@ -472,9 +510,9 @@ impl VectorIndexRegistry {
             .iter()
             .map(|(name, index)| {
                 let dimension = *index.dimension.read();
-                let slots = index
+                let slots = index.slots.read();
+                let slots = slots
                     .entries
-                    .read()
                     .iter()
                     .map(|slot| {
                         slot.as_ref()
@@ -497,18 +535,18 @@ impl VectorIndexRegistry {
     pub fn restore_flat_slots(&self, snapshot: FlatVectorSnapshot) -> bool {
         let mut index = VectorIndex::new(String::from_utf8_lossy(&snapshot.name));
         *index.dimension.get_mut() = snapshot.dimension;
-        for (position, slot) in snapshot.slots.iter().enumerate() {
-            if let Some(entry) = slot
-                && index
-                    .key_map
-                    .get_mut()
-                    .insert(entry.key.clone(), position)
-                    .is_some()
-            {
-                return false;
+        let slots = index.slots.get_mut();
+        slots.entries.resize_with(snapshot.slots.len(), || None);
+        for (position, slot) in snapshot.slots.into_iter().enumerate() {
+            if let Some(entry) = slot {
+                if slots.key_map.contains_key(&entry.key) {
+                    return false;
+                }
+                slots.write_at(position, entry);
+            } else {
+                slots.free.insert(position);
             }
         }
-        *index.entries.get_mut() = snapshot.slots;
         let mut indexes = self.indexes.write();
         match indexes.entry(snapshot.name) {
             std::collections::hash_map::Entry::Occupied(_) => false,
@@ -516,6 +554,13 @@ impl VectorIndexRegistry {
                 entry.insert(Arc::new(index));
                 true
             }
+        }
+    }
+
+    /// Returns expired flat vector slots to their indexes for reuse.
+    pub fn reclaim_expired_flat(&self, now_sec: u32) {
+        for index in self.indexes.read().values() {
+            index.reclaim_expired(now_sec);
         }
     }
 
@@ -546,6 +591,33 @@ impl VectorIndexRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiration_reclaims_payloads_and_reuses_slots_after_updates() {
+        let registry = VectorIndexRegistry::new();
+        let index = registry.get_or_create(b"ttl");
+        for i in 0..64 {
+            index
+                .insert(&[i], &[1.0], Some(&[7; 1024]), Some(1), 100, 0, None)
+                .unwrap();
+        }
+        index
+            .insert(&[1], &[1.0], Some(b"updated"), Some(3), 100, 0, None)
+            .unwrap();
+        registry.reclaim_expired_flat(101);
+        assert_eq!(index.stats(101).active_vectors, 1);
+        assert!(!index.delete(&[0]));
+        for i in 64..127 {
+            index
+                .insert(&[i], &[1.0], None, Some(1), 101, 0, None)
+                .unwrap();
+        }
+        assert_eq!(index.stats(101).total_vectors, 64);
+        registry.reclaim_expired_flat(102);
+        assert_eq!(index.stats(102).active_vectors, 1);
+        registry.reclaim_expired_flat(103);
+        assert_eq!(index.stats(103).active_vectors, 0);
+    }
 
     #[test]
     fn test_vector_index_basic_crud() {

@@ -25,8 +25,8 @@ pub const VALUE_TYPE_STRING: u8 = 0;
 pub const VALUE_TYPE_HASH: u8 = 1;
 
 /// Maximum key byte length stored inline inside a 64-byte `HashEntry` (Small String Optimization).
-/// Keys longer than 40 bytes store their 40-byte prefix inline and full bytes in `SwissTable::overflow_keys`.
-pub const INLINE_KEY_CAPACITY: usize = 40;
+/// Keys longer than 36 bytes store their 36-byte prefix inline and full bytes in `SwissTable::overflow_keys`.
+pub const INLINE_KEY_CAPACITY: usize = 36;
 /// Largest key representable in the table and its persistence formats.
 pub const MAX_KEY_LEN: usize = u16::MAX as usize;
 
@@ -45,8 +45,8 @@ pub struct TableEntry {
     pub slab_block_id: SlabBlockId,
     /// Byte length of the value stored in the slab slot.
     pub value_len: u32,
-    /// Absolute expiration timestamp in epoch seconds (0 = persistent).
-    pub expire_at_secs: u32,
+    /// Absolute expiration timestamp in epoch milliseconds (0 = persistent).
+    pub expires_at_ms: u64,
     /// Type descriptor for stored value (0 = String, 1 = Hash).
     pub value_type: u8,
     /// Whether the original key bytes are known, including a zero-length key.
@@ -61,7 +61,7 @@ pub struct SnapshotPayloadEntry {
     pub has_key: bool,
     pub value_type: u8,
     pub val_bytes: Vec<u8>,
-    pub expire_at: u32,
+    pub expires_at_ms: u64,
 }
 
 const _: () = assert!(
@@ -78,11 +78,11 @@ const _: () = assert!(
 /// | 0      | `key_hash`       | 8 B  | Full 64-bit key hash (XXH3)                     |
 /// | 8      | `slab_block_id`  | 4 B  | Opaque handle into the slab pool                |
 /// | 12     | `value_len`      | 4 B  | Byte length of the stored value                 |
-/// | 16     | `expire_at_secs` | 4 B  | Absolute expiration epoch seconds               |
-/// | 20     | `access_flags`   | 1 B  | S3-FIFO access and key presence bits            |
-/// | 21     | `value_type`     | 1 B  | Type descriptor (0 = String, 1 = Hash)          |
-/// | 22     | `key_len`        | 2 B  | Full byte length of key                        |
-/// | 24–63  | `inline_key`     | 40 B | Inline SSO key bytes (or 40-byte prefix if >40B)|
+/// | 16     | `expires_at_ms` | 8 B  | Absolute expiration epoch milliseconds               |
+/// | 24     | `access_flags`   | 1 B  | S3-FIFO access and key presence bits            |
+/// | 25     | `value_type`     | 1 B  | Type descriptor (0 = String, 1 = Hash)          |
+/// | 26     | `key_len`        | 2 B  | Full byte length of key                        |
+/// | 28–63  | `inline_key`     | 36 B | Inline SSO key bytes (or 36-byte prefix if >36B)|
 #[repr(C, align(64))]
 pub struct HashEntry {
     /// Full 64-bit hash of the key used for fingerprint verification.
@@ -91,16 +91,16 @@ pub struct HashEntry {
     pub slab_block_id: SlabBlockId,
     /// Byte length of the value stored in the slab slot.
     pub value_len: u32,
-    /// Absolute expiration timestamp in epoch seconds (0 = persistent / no TTL).
-    pub expire_at_secs: u32,
+    /// Absolute expiration timestamp in epoch milliseconds (0 = persistent / no TTL).
+    pub expires_at_ms: u64,
     /// S3-FIFO frequency and key-presence flags.
     /// Updated with a lock-free `fetch_or(1, Relaxed)` on every GET.
     pub access_flags: AtomicU8,
     /// Type descriptor for stored value (0 = String, 1 = Hash).
     pub value_type: u8,
-    /// Full byte length of the raw key (over 40 bytes uses overflow storage).
+    /// Full byte length of the raw key (over 36 bytes uses overflow storage).
     pub key_len: u16,
-    /// Inline Small String Optimization (SSO) key buffer (full key if <= 40B, or 40B prefix if > 40B).
+    /// Inline Small String Optimization (SSO) key buffer (full key if <= 36B, or 40B prefix if > 40B).
     pub inline_key: [u8; INLINE_KEY_CAPACITY],
 }
 
@@ -116,7 +116,7 @@ impl Default for HashEntry {
             key_hash: 0,
             slab_block_id: SlabBlockId(0),
             value_len: 0,
-            expire_at_secs: 0,
+            expires_at_ms: 0,
             access_flags: AtomicU8::new(0),
             value_type: VALUE_TYPE_STRING,
             key_len: 0,
@@ -132,19 +132,19 @@ impl HashEntry {
         Self::with_ttl(key_hash, slab_block_id, value_len, 0)
     }
 
-    /// Constructs a new `HashEntry` (string type) with an explicit expiration timestamp in epoch seconds.
+    /// Constructs a new `HashEntry` (string type) with an explicit expiration timestamp in epoch milliseconds.
     #[inline]
     pub fn with_ttl(
         key_hash: u64,
         slab_block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
     ) -> Self {
         Self::with_type(
             key_hash,
             slab_block_id,
             value_len,
-            expire_at_secs,
+            expires_at_ms,
             VALUE_TYPE_STRING,
         )
     }
@@ -155,14 +155,14 @@ impl HashEntry {
         key_hash: u64,
         slab_block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
         value_type: u8,
     ) -> Self {
         Self {
             key_hash,
             slab_block_id,
             value_len,
-            expire_at_secs,
+            expires_at_ms,
             access_flags: AtomicU8::new(0),
             value_type,
             key_len: 0,
@@ -177,14 +177,14 @@ impl HashEntry {
         key: &[u8],
         slab_block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
         value_type: u8,
     ) -> Self {
         let mut entry = Self::with_type(
             key_hash,
             slab_block_id,
             value_len,
-            expire_at_secs,
+            expires_at_ms,
             value_type,
         );
         entry.set_inline_key(key);
@@ -213,17 +213,17 @@ impl HashEntry {
         *self.access_flags.get_mut() &= !ACCESS_BIT_ACCESSED;
     }
 
-    /// Returns the inline key bytes (up to 40 bytes).
+    /// Returns the inline key bytes (up to 36 bytes).
     #[inline(always)]
     pub fn inline_key_prefix(&self) -> &[u8] {
         let len = (self.key_len as usize).min(INLINE_KEY_CAPACITY);
         &self.inline_key[..len]
     }
 
-    /// Returns `true` if this entry has expired relative to `now_secs`.
+    /// Returns `true` if this entry has expired relative to `now_ms`.
     #[inline(always)]
-    pub fn is_expired(&self, now_secs: u32) -> bool {
-        self.expire_at_secs != 0 && self.expire_at_secs <= now_secs
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms != 0 && self.expires_at_ms <= now_ms
     }
 
     /// Marks this entry as accessed (S3-FIFO promotion flag).
@@ -254,7 +254,7 @@ impl HashEntry {
         TableEntry {
             slab_block_id: self.slab_block_id,
             value_len: self.value_len,
-            expire_at_secs: self.expire_at_secs,
+            expires_at_ms: self.expires_at_ms,
             value_type: self.value_type,
             has_key: self.has_key(),
         }

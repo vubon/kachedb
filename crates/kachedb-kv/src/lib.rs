@@ -7,6 +7,7 @@
 pub mod lease;
 pub mod manifest;
 pub mod metrics;
+mod namespace;
 pub mod orchestrator;
 pub mod session;
 pub mod tier_coordinator;
@@ -17,6 +18,7 @@ pub use manifest::{
     RamSlotHandle, TierState, compute_v1_radix_scope_key,
 };
 pub use metrics::{KvCacheMetricsSnapshot, KvMetrics};
+pub use namespace::{NamespaceInfo, NamespaceInvalidation, audit_namespace_invalidation_rejection};
 pub use orchestrator::{
     CommitGroupSpec, HelloReply, KvCacheOrchestrator, KvError, KvOrchestratorConfig,
     MAX_KV_BATCH_ITEMS, PeerCreds, validate_kv_namespace, validate_kv_session_id,

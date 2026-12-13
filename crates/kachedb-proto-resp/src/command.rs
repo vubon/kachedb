@@ -266,6 +266,18 @@ pub enum Command<'a> {
     KvStats,
     /// `KVADMIN NVME REOPEN` (serialized Tier 3 reopen over OS-authenticated Unix socket).
     KvAdminNvmeReopen,
+    /// `KVADMIN NAMESPACE INFO <namespace>`.
+    KvNamespaceInfo {
+        /// The coordinator validates these bytes as a registered namespace.
+        namespace: &'a [u8],
+    },
+    /// `KVADMIN NAMESPACE INVALIDATE <namespace> <boot_token> <generation> <request_id>`.
+    KvNamespaceInvalidate {
+        namespace: &'a [u8],
+        boot_token: &'a [u8],
+        expected_generation: u64,
+        request_id: &'a [u8],
+    },
     /// Inline Unix-only KV verb fallback recognized for TCP isolation (`BR1.3`).
     KvReservedVerb { verb: &'a [u8] },
     /// `FLUSHDB`
@@ -812,15 +824,52 @@ fn parse_kv_command_raw<'a>(args: &[&'a [u8]]) -> Option<Result<Command<'a>, Res
         });
     }
     if cmd_name.eq_ignore_ascii_case(b"KVADMIN") {
-        return Some(if args.len() != 3 {
-            Err(RespError::WrongArgumentCount {
+        return Some((|| {
+            let wrong_count = || RespError::WrongArgumentCount {
                 command: "KVADMIN".into(),
-            })
-        } else if args[1].eq_ignore_ascii_case(b"NVME") && args[2].eq_ignore_ascii_case(b"REOPEN") {
-            Ok(Command::KvAdminNvmeReopen)
-        } else {
-            Err(RespError::SyntaxError)
-        });
+            };
+            let [_, area, action, rest @ ..] = args else {
+                return Err(wrong_count());
+            };
+            if area.eq_ignore_ascii_case(b"NVME") && action.eq_ignore_ascii_case(b"REOPEN") {
+                if !rest.is_empty() {
+                    return Err(wrong_count());
+                }
+                Ok(Command::KvAdminNvmeReopen)
+            } else if area.eq_ignore_ascii_case(b"NAMESPACE")
+                && action.eq_ignore_ascii_case(b"INFO")
+            {
+                let [namespace] = rest else {
+                    return Err(wrong_count());
+                };
+                if namespace.len() > 256 {
+                    return Err(RespError::KvProtocolError("kv_invalid_key".into()));
+                }
+                Ok(Command::KvNamespaceInfo { namespace })
+            } else if area.eq_ignore_ascii_case(b"NAMESPACE")
+                && action.eq_ignore_ascii_case(b"INVALIDATE")
+            {
+                let [namespace, boot_token, generation, request_id] = rest else {
+                    return Err(wrong_count());
+                };
+                // Reject oversized operands before the Unix listener copies the frame
+                // into the mutation queue. A boot token has at most 20+1+32 bytes.
+                if namespace.len() > 256 || boot_token.len() > 53 || request_id.len() > 128 {
+                    return Err(RespError::KvProtocolError("kv_invalid_key".into()));
+                }
+                if generation.len() > 20 {
+                    return Err(RespError::InvalidInteger);
+                }
+                Ok(Command::KvNamespaceInvalidate {
+                    namespace,
+                    boot_token,
+                    expected_generation: parse_kv_u64(generation)?,
+                    request_id,
+                })
+            } else {
+                Err(RespError::SyntaxError)
+            }
+        })());
     }
     None
 }
@@ -1558,6 +1607,8 @@ impl<'a> Command<'a> {
                 | Command::KvPrefetch { .. }
                 | Command::KvStatus { .. }
                 | Command::KvAdminNvmeReopen
+                | Command::KvNamespaceInfo { .. }
+                | Command::KvNamespaceInvalidate { .. }
                 | Command::KvReservedVerb { .. }
         )
     }

@@ -1,5 +1,8 @@
 //! Administrative, server, and session command execution handlers (`PING`, `ECHO`, `HELLO`, `CLIENT`, `INFO`, `DBSIZE`, `TYPE`, `FLUSHDB`, `FLUSHALL`).
 
+use std::sync::LazyLock;
+use std::time::Instant;
+
 use kachedb_core::pool::SlotAllocator;
 use kachedb_hash::{ShardedSwissTable, VALUE_TYPE_HASH, hash_key};
 use kachedb_proto_resp::{
@@ -11,6 +14,13 @@ use kachedb_vector::VectorIndexRegistry;
 use super::ClientState;
 use crate::error::NetError;
 
+static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Starts the monotonic clock reported by `INFO` at daemon startup.
+pub fn start_uptime_clock() {
+    LazyLock::force(&PROCESS_START);
+}
+
 /// Executes administrative, diagnostic, and server-level commands.
 pub fn handle_admin(
     cmd: Command<'_>,
@@ -18,7 +28,7 @@ pub fn handle_admin(
     table: &ShardedSwissTable,
     pool: &mut impl SlotAllocator,
     vectors: &VectorIndexRegistry,
-    now_sec: u32,
+    now_ms: u64,
     mut client_state: Option<&mut ClientState>,
 ) -> Result<bool, NetError> {
     match cmd {
@@ -155,16 +165,16 @@ pub fn handle_admin(
                   simd_kernel:auto\r\n",
                 os = std::env::consts::OS,
                 pid = std::process::id(),
-                uptime = now_sec,
+                uptime = PROCESS_START.elapsed().as_secs(),
                 used_mem = pool.total_allocated_bytes(),
                 used_mem_human = pool.total_allocated_bytes() as f64 / (1024.0 * 1024.0),
                 megaslabs = pool.arena_count(),
                 active_slots = table.len(),
                 total_keys = table.len(),
                 anon_keys = table.anonymous_key_count(),
-                vec_indices = vectors.overall_stats(now_sec).0,
-                vec_total = vectors.overall_stats(now_sec).1,
-                vec_mem = vectors.overall_stats(now_sec).2,
+                vec_indices = vectors.overall_stats(super::seconds_from_millis(now_ms)).0,
+                vec_total = vectors.overall_stats(super::seconds_from_millis(now_ms)).1,
+                vec_mem = vectors.overall_stats(super::seconds_from_millis(now_ms)).2,
             );
             if include_kvcache {
                 info_text.push_str("\r\n");
@@ -191,7 +201,7 @@ pub fn handle_admin(
         }
         Command::Type { key } => {
             let h = hash_key(key);
-            if let Some(entry) = table.lookup_key_checked(h, key, now_sec) {
+            if let Some(entry) = table.lookup_key_checked(h, key, now_ms) {
                 if entry.value_type == VALUE_TYPE_HASH {
                     encode_simple_string(write_buf, "hash");
                 } else {

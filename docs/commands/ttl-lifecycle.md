@@ -99,6 +99,6 @@ Removes the timeout from a key, converting it back to a permanent key.
                                [ Event Loop Tick ]
 ```
 
-1. **In-Place Mutation:** `EXPIRE` and `PERSIST` mutate `expiry_sec: u32` in the 64-byte `TableEntry` in-place.
-2. **Zero Allocation Jitter:** Scheduling a key in the timing wheel appends to a per-bucket pre-allocated array.
-3. **Double-Free Safety:** When the 1-second tick advances, the worker thread executes `table.remove_if_matching(key_hash, slab_block_id)`. If the key was updated or replaced by a new `SET` command, the stale entry is safely ignored without double-deallocating slab blocks.
+1. `EXPIRE` and `PERSIST` update the millisecond deadline in the 64-byte hash entry. Lookups use that exact deadline.
+2. The timing wheel schedules each slot for the first whole-second bucket at or after its deadline. The slot becomes eligible for background reclamation at that tick.
+3. The worker retires a slot only when the key, slot ID, allocation generation, and deadline still match. A stale event cannot reclaim a replacement allocation.

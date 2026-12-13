@@ -321,6 +321,9 @@ impl UringWorkerThread {
             let now_sec = epoch_seconds();
             if now_sec != last_tick {
                 last_tick = now_sec;
+                if self.core_id == 0 {
+                    crate::connection::DEFAULT_VECTORS.reclaim_expired_flat(now_sec);
+                }
                 maintain_slabs(
                     &self.table,
                     &mut self.pool,
@@ -328,9 +331,6 @@ impl UringWorkerThread {
                     now_sec,
                     &mut expired_entries,
                 );
-                for state in connections.values_mut() {
-                    state.conn.set_current_sec(now_sec);
-                }
             }
 
             // — CQ processing: build pending_sq but do NOT touch ring.submission() yet —
@@ -361,8 +361,7 @@ impl UringWorkerThread {
                                         );
                                     }
 
-                                    let mut state = ConnState::new(client_fd);
-                                    state.conn.set_current_sec(now_sec);
+                                    let state = ConnState::new(client_fd);
                                     let recv_ptr = state.recv_buf.as_ptr() as *mut u8;
                                     let recv_len = state.recv_buf.len();
                                     connections.insert(conn_token, state);
