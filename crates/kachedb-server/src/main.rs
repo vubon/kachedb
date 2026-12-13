@@ -23,6 +23,7 @@ use kachedb_nvme::{NvmeConfig, NvmeStore};
 use kachedb_shm::{KvShmArenaConfig, KvShmArenaManager, ShmChannel};
 
 fn main() {
+    kachedb_net::connection::admin::start_uptime_clock();
     // Process-wide fail-stop: unexpected worker thread panics abort immediately to prevent dangling slab memory
     let orig_panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -238,6 +239,7 @@ fn main() {
         let orch_cfg = KvOrchestratorConfig {
             metadata_max_bytes: (config.kv.kv_metadata_max_mb as u64).saturating_mul(1024 * 1024),
             max_sessions: config.kv.kv_max_sessions,
+            max_namespaces: config.kv.kv_max_namespaces,
             max_active_leases: config.kv.kv_max_active_leases,
             lease_ttl_ms: config.kv.kv_lease_ttl_ms,
             high_watermark: config.kv.kv_ram_high_watermark,
@@ -462,15 +464,12 @@ fn main() {
     // 4. Perform final shutdown snapshot while all memory pools and slab slots are guaranteed intact!
     if config.snapshot_enabled && workers_paused {
         log::info!("Snapshot worker: performing final shutdown snapshot...");
-        let now_sec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
+        let now_ms = kachedb_core::epoch_millis();
         match snapshot::save_snapshot(
             &config.snapshot_path,
             &shared_table,
             &kachedb_net::DEFAULT_VECTORS,
-            now_sec,
+            now_ms,
             Some(&enc_config),
         ) {
             Ok(stats) => {

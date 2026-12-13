@@ -12,34 +12,29 @@ pub fn handle_expiry(
     write_buf: &mut Vec<u8>,
     table: &ShardedSwissTable,
     pool: &mut impl SlotAllocator,
-    now_sec: u32,
+    now_ms: u64,
     timing_wheel: Option<&mut HashedTimingWheel>,
 ) -> Result<bool, NetError> {
-    let seconds = |value: i64| u32::try_from(value).unwrap_or(u32::MAX);
+    let relative = |milliseconds: i64| {
+        u64::try_from(milliseconds)
+            .ok()
+            .filter(|&ttl| ttl > 0)
+            .map(|ttl| now_ms.saturating_add(ttl))
+    };
+    let absolute = |milliseconds: i64| {
+        u64::try_from(milliseconds)
+            .ok()
+            .filter(|&deadline| deadline > now_ms)
+    };
     let (key, deadline) = match cmd {
-        Command::Expire { key, seconds: ttl } => {
-            (key, (ttl > 0).then(|| now_sec.saturating_add(seconds(ttl))))
-        }
-        Command::PExpire { key, milliseconds } => (
-            key,
-            (milliseconds > 0)
-                .then(|| now_sec.saturating_add(seconds((milliseconds / 1000).max(1)))),
-        ),
-        Command::ExpireAt { key, timestamp } => (
-            key,
-            (timestamp > i64::from(now_sec)).then(|| seconds(timestamp)),
-        ),
-        Command::PExpireAt { key, timestamp_ms } => {
-            let timestamp = timestamp_ms / 1000;
-            (
-                key,
-                (timestamp > i64::from(now_sec)).then(|| seconds(timestamp)),
-            )
-        }
+        Command::Expire { key, seconds } => (key, relative(seconds.saturating_mul(1000))),
+        Command::PExpire { key, milliseconds } => (key, relative(milliseconds)),
+        Command::ExpireAt { key, timestamp } => (key, absolute(timestamp.saturating_mul(1000))),
+        Command::PExpireAt { key, timestamp_ms } => (key, absolute(timestamp_ms)),
         Command::Ttl { key } | Command::PTtl { key } => {
-            let ttl = table.get_key_ttl(hash_key(key), key, now_sec);
-            let ttl = if ttl > 0 && matches!(cmd, Command::PTtl { .. }) {
-                ttl * 1000
+            let ttl = table.get_key_ttl(hash_key(key), key, now_ms);
+            let ttl = if ttl > 0 && matches!(cmd, Command::Ttl { .. }) {
+                ttl.saturating_add(500) / 1000
             } else {
                 ttl
             };
@@ -47,7 +42,7 @@ pub fn handle_expiry(
             return Ok(true);
         }
         Command::Persist { key } => {
-            let updated = table.persist_key(hash_key(key), key, now_sec);
+            let updated = table.persist_key(hash_key(key), key, now_ms);
             encode_integer(write_buf, i64::from(updated));
             return Ok(true);
         }
@@ -58,12 +53,12 @@ pub fn handle_expiry(
     let updated = if let Some(deadline) = deadline {
         table.with_shard_mut(hash, |shard| {
             let Some(block) = shard
-                .lookup_key_checked(hash, key, now_sec)
+                .lookup_key_checked(hash, key, now_ms)
                 .map(|entry| entry.slab_block_id)
             else {
                 return false;
             };
-            if !shard.update_key_ttl(hash, key, deadline, now_sec) {
+            if !shard.update_key_ttl(hash, key, deadline, now_ms) {
                 return false;
             }
             // Capture the allocation's generation while the shard still protects it.
@@ -74,7 +69,7 @@ pub fn handle_expiry(
         })
     } else {
         let removed = table.with_shard_mut(hash, |shard| {
-            shard.lookup_key_checked(hash, key, now_sec)?;
+            shard.lookup_key_checked(hash, key, now_ms)?;
             shard.remove_key(hash, key)
         });
         if let Some(entry) = removed {

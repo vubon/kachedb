@@ -413,24 +413,47 @@ impl<M: Clone + Send + Sync + 'static> KvRadixIndex<M> {
     /// Clears only the manifest selected by the caller while holding the radix writer lock.
     pub fn clear_and_prune_node_with_guard(
         &self,
-        _guard: &KvRadixWriteGuard<'_>,
+        guard: &KvRadixWriteGuard<'_>,
         node: &Arc<KvRadixNode<M>>,
         matches: impl FnOnce(&M) -> bool,
     ) -> u64 {
-        {
-            let mut manifest = node.manifest.write();
-            if manifest.as_ref().is_some_and(matches) {
-                *manifest = None;
-            }
-        }
-        self.prune_empty_chain_locked(Arc::clone(node))
+        self.clear_manifest_with_guard(guard, node, matches);
+        self.prune_empty_chain_locked(Arc::clone(node), usize::MAX)
+            .0
     }
 
-    fn prune_empty_chain_locked(&self, mut cur: Arc<KvRadixNode<M>>) -> u64 {
+    /// Clears the selected manifest and leaves topology pruning to the caller.
+    pub fn clear_manifest_with_guard(
+        &self,
+        _guard: &KvRadixWriteGuard<'_>,
+        node: &Arc<KvRadixNode<M>>,
+        matches: impl FnOnce(&M) -> bool,
+    ) {
+        let mut manifest = node.manifest.write();
+        if manifest.as_ref().is_some_and(matches) {
+            *manifest = None;
+        }
+    }
+
+    /// Prunes a bounded part of an empty path and returns the next ancestor, if any.
+    pub fn prune_retired_path(
+        &self,
+        node: Arc<KvRadixNode<M>>,
+        limit: usize,
+    ) -> (u64, Option<Arc<KvRadixNode<M>>>) {
+        let _guard = self.lock_writer();
+        self.prune_empty_chain_locked(node, limit)
+    }
+
+    fn prune_empty_chain_locked(
+        &self,
+        mut cur: Arc<KvRadixNode<M>>,
+        limit: usize,
+    ) -> (u64, Option<Arc<KvRadixNode<M>>>) {
         let mut freed_bytes = 0u64;
         let mut freed_nodes = 0usize;
 
-        while !cur.edge_key.tokens.is_empty() {
+        while freed_nodes < limit && !cur.edge_key.tokens.is_empty() {
             if cur.manifest.read().is_some() || cur.has_children() {
                 break;
             }
@@ -459,7 +482,9 @@ impl<M: Clone + Send + Sync + 'static> KvRadixIndex<M> {
             }
         }
 
-        if let Some(scope_key) = cur.scope_key
+        let continuation = (freed_nodes == limit).then(|| Arc::clone(&cur));
+        if continuation.is_none()
+            && let Some(scope_key) = cur.scope_key
             && cur.manifest.read().is_none()
             && !cur.has_children()
         {
@@ -480,7 +505,7 @@ impl<M: Clone + Send + Sync + 'static> KvRadixIndex<M> {
             self.topology_bytes
                 .fetch_sub(freed_bytes, Ordering::Relaxed);
         }
-        freed_bytes
+        (freed_bytes, continuation)
     }
 
     /// Clears a node's manifest by path to `None` (`Empty` topology node) if its current

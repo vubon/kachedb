@@ -162,6 +162,40 @@ For the comprehensive wire format (`KDB\x03`) and security architecture, see [Sn
 
 ---
 
+## KV Cache Namespace Invalidation
+
+With `kv-cache-enabled yes`, inspect and invalidate a namespace through the daemon's
+`kv-unix-socket` as the daemon user. The namespace is registered when its first worker session
+completes `KVHELLO`. `kv-max-namespaces` or `--kv-max-namespaces` limits the number of distinct
+names registered per daemon boot. The default is 1,024, and registrations count against the
+KV metadata budget.
+
+```bash
+kachedb-cli kv namespace info --unix-socket /var/run/kachedb/kachedb-kv.sock sglang-prod
+kachedb-cli kv namespace invalidate --unix-socket /var/run/kachedb/kachedb-kv.sock sglang-prod
+```
+
+Inspection reports the boot token, namespace generation, indexed manifest count, and logical
+payload bytes. Invalidation requires confirmation. For automation, pass `--yes` and use
+`--expected-boot-token TOKEN --expected-generation N` to protect an earlier inspection.
+Supply `--request-id ID` to correlate the invalidation receipt with the server audit log.
+Exit codes are `0` for success or a declined prompt, `1` for a rejected command or arguments,
+`2` for a version conflict, `3` for an unsupported server, and `4` for a connection or
+protocol failure.
+
+If the outcome is uncertain, reuse the inspected boot token and generation and the same
+request ID. An applied invalidation makes that pair stale, so a retry with the same pair
+cannot advance the generation twice. Inspect again before authorizing any subsequent
+invalidation with the new pair.
+
+New storage lookups miss immediately after invalidation. Existing read leases can finish,
+and writes with leases from the previous generation receive `ERR kv_namespace_changed`.
+RAM and NVMe slots become reusable after outstanding leases or I/O finish. Engine-local cache
+clearing is controlled by the engine. Check `KVSTATS` or `INFO kvcache` for aggregate retirement
+progress and inspect the namespace for its current generation and population.
+
+---
+
 ## 🐧 Linux Kernel & `io_uring` Tuning
 
 For maximum throughput on Linux (> 2.5M QPS), apply the following kernel optimizations:

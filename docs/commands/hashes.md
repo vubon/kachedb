@@ -241,8 +241,8 @@ client.hdel("session:agent_42", "status")
 
 ---
 
-## 💾 Durability & Snapshots (Format V7)
+## 💾 Durability & Snapshots (Format V8)
 
 AOF hash records store the resulting field-value pairs and absolute expiration deadline. An explicit zero deadline represents a persistent hash. Legacy hash AOF records use the recorded evaluation second during replay, so a hash recreated at its original deadline starts with only the new fields.
 
-Plaintext and encrypted V7 snapshots preserve original key bytes, value types, hash field-value pairs, and the AOF checkpoint when available. [Snapshot recovery rules](./scanning.md#-snapshot-durability--recovery-format-v7)
+Plaintext and encrypted V8 snapshots preserve original key bytes, value types, hash field-value pairs, and the AOF checkpoint when available. [Snapshot recovery rules](./scanning.md#-snapshot-durability--recovery-format-v8)

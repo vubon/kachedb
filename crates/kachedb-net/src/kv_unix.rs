@@ -35,6 +35,7 @@ use crate::error::NetError;
 const LISTENER_TOKEN: Token = Token(0);
 const COMPLETIONS_TOKEN: Token = Token(1);
 const MUTATION_WORKERS: usize = 2;
+const MAX_PENDING_NAMESPACE_OPS: usize = 32;
 const MAX_UNIX_CONNECTIONS: usize = 1024;
 const MAX_PENDING_MUTATIONS: usize = MAX_UNIX_CONNECTIONS;
 const READ_CHUNK_SIZE: usize = 64 * 1024;
@@ -175,6 +176,7 @@ struct ControlState {
     dead_sessions: HashSet<String>,
     pending: HashMap<Token, PendingMutation>,
     mutations: Sender<Mutation>,
+    namespace_ops: Sender<Mutation>,
     admin_ops: Sender<Token>,
     admin_pending: Option<Token>,
 }
@@ -332,6 +334,8 @@ impl KvUnixControlServer {
 
         let waker = Arc::new(Waker::new(poll.registry(), COMPLETIONS_TOKEN)?);
         let (mutations, requests) = crossbeam_channel::bounded(MAX_PENDING_MUTATIONS);
+        let (namespace_ops, namespace_requests) =
+            crossbeam_channel::bounded(MAX_PENDING_NAMESPACE_OPS);
         let (admin_ops, admin_requests) = crossbeam_channel::bounded(1);
         let (replies, completions) = crossbeam_channel::unbounded();
         // A blocking filesystem call in reopen has its own lifetime. The admin thread
@@ -352,6 +356,17 @@ impl KvUnixControlServer {
                 );
             })?;
         std::thread::scope(|scope| {
+            let namespace_replies = replies.clone();
+            let namespace_waker = Arc::clone(&waker);
+            let namespace_orchestrator = Arc::clone(&self.orchestrator);
+            scope.spawn(move || {
+                run_mutations(
+                    namespace_requests,
+                    namespace_replies,
+                    &namespace_waker,
+                    &namespace_orchestrator,
+                );
+            });
             for _ in 0..MUTATION_WORKERS {
                 let requests = requests.clone();
                 let replies = replies.clone();
@@ -366,6 +381,7 @@ impl KvUnixControlServer {
                 dead_sessions: HashSet::new(),
                 pending: HashMap::new(),
                 mutations,
+                namespace_ops,
                 admin_ops,
                 admin_pending: None,
             };
@@ -737,22 +753,54 @@ impl KvUnixControlServer {
             | Command::KvHandoff { .. }
             | Command::KvRelease { .. }
             | Command::KvPrefetch { .. }
+            | Command::KvNamespaceInfo { .. }
+            | Command::KvNamespaceInvalidate { .. }
                 if self.orchestrator.is_enabled() =>
             {
-                let Some(sid) = sid else {
-                    encode_error(write_buf, &KvError::InvalidKey.to_resp_error());
-                    return true;
+                let is_namespace_admin = matches!(
+                    cmd,
+                    Command::KvNamespaceInfo { .. } | Command::KvNamespaceInvalidate { .. }
+                );
+                let sid = match sid {
+                    Some(sid) => sid,
+                    None if is_namespace_admin => "",
+                    None => {
+                        encode_error(write_buf, &KvError::InvalidKey.to_resp_error());
+                        return true;
+                    }
                 };
-                if state.pending.len() >= MAX_PENDING_MUTATIONS {
+                if !is_namespace_admin && state.pending.len() >= MAX_PENDING_MUTATIONS {
                     encode_error(write_buf, &KvError::OpInProgress.to_resp_error());
                     return true;
                 }
+                let queue = if is_namespace_admin {
+                    &state.namespace_ops
+                } else {
+                    &state.mutations
+                };
                 let request = Mutation {
                     token,
                     peer: peer.creds,
                     frame: frame.to_vec(),
                 };
-                if state.mutations.try_send(request).is_err() {
+                if let Err(err) = queue.try_send(request) {
+                    if let Command::KvNamespaceInvalidate {
+                        namespace,
+                        request_id,
+                        ..
+                    } = cmd
+                    {
+                        kachedb_kv::audit_namespace_invalidation_rejection(
+                            peer.creds,
+                            namespace,
+                            request_id,
+                            KvError::OpInProgress,
+                        );
+                    }
+                    if matches!(err, crossbeam_channel::TrySendError::Full(_)) {
+                        encode_error(write_buf, &KvError::OpInProgress.to_resp_error());
+                        return true;
+                    }
                     return false;
                 }
                 let client_op_id = match cmd {
@@ -1126,6 +1174,61 @@ fn dispatch_unix_command(
             } else {
                 let text = orchestrator.info_kvcache_section();
                 encode_bulk_string(write_buf, text.as_bytes());
+            }
+            true
+        }
+        Command::KvNamespaceInfo { namespace } => {
+            let result = std::str::from_utf8(namespace)
+                .map_err(|_| KvError::InvalidKey)
+                .and_then(|ns| orchestrator.kv_namespace_info(ns));
+            match result {
+                Ok(info) => {
+                    encode_array_header(write_buf, 5);
+                    encode_u64_bulk(write_buf, info.boot_epoch_id);
+                    encode_bulk_string(write_buf, info.boot_token.as_bytes());
+                    encode_u64_bulk(write_buf, info.generation);
+                    encode_u64_bulk(write_buf, info.manifest_count as u64);
+                    encode_u64_bulk(write_buf, info.logical_payload_bytes);
+                }
+                Err(err) => encode_error(write_buf, &err.to_resp_error()),
+            }
+            true
+        }
+        Command::KvNamespaceInvalidate {
+            namespace,
+            boot_token,
+            expected_generation,
+            request_id,
+        } => {
+            let as_str = |bytes| std::str::from_utf8(bytes).map_err(|_| KvError::InvalidKey);
+            let result = match (as_str(namespace), as_str(boot_token), as_str(request_id)) {
+                (Ok(namespace), Ok(boot_token), Ok(request_id)) => orchestrator
+                    .kv_namespace_invalidate(
+                        peer,
+                        namespace,
+                        boot_token,
+                        expected_generation,
+                        request_id,
+                    ),
+                _ => {
+                    kachedb_kv::audit_namespace_invalidation_rejection(
+                        peer,
+                        namespace,
+                        request_id,
+                        KvError::InvalidKey,
+                    );
+                    Err(KvError::InvalidKey)
+                }
+            };
+            match result {
+                Ok(reply) => {
+                    encode_array_header(write_buf, 4);
+                    encode_u64_bulk(write_buf, reply.boot_epoch_id);
+                    encode_u64_bulk(write_buf, reply.previous_generation);
+                    encode_u64_bulk(write_buf, reply.new_generation);
+                    encode_bulk_string(write_buf, request_id);
+                }
+                Err(err) => encode_error(write_buf, &err.to_resp_error()),
             }
             true
         }
@@ -1579,12 +1682,14 @@ mod tests {
     #[test]
     fn admin_reopen_rejects_overlap_even_after_worker_dequeues_request() {
         let (mutations, _mutation_rx) = crossbeam_channel::bounded(1);
+        let (namespace_ops, _namespace_rx) = crossbeam_channel::bounded(1);
         let (admin_ops, admin_rx) = crossbeam_channel::bounded(1);
         let mut state = ControlState {
             monitors: HashMap::new(),
             dead_sessions: HashSet::new(),
             pending: HashMap::new(),
             mutations,
+            namespace_ops,
             admin_ops,
             admin_pending: None,
         };
@@ -1680,7 +1785,7 @@ mod tests {
         let mut pool = SlabPool::new(0, 4 * 1024 * 1024).unwrap();
         let mut cs = ClientState::default(); // TransportKind::Tcp
 
-        let tcp_forbidden_cmds: [&[u8]; 13] = [
+        let tcp_forbidden_cmds: [&[u8]; 15] = [
             b"*2\r\n$9\r\nKVGOODBYE\r\n$2\r\nw1\r\n",
             b"*4\r\n$7\r\nKVHELLO\r\n$1\r\n1\r\n$2\r\nw1\r\n$7\r\ndefault\r\n",
             b"*6\r\n$7\r\nKVALLOC\r\n$2\r\nw1\r\n$1\r\n1\r\n$7\r\ndefault\r\n$1\r\n0\r\n$1\r\n1\r\n",
@@ -1694,6 +1799,8 @@ mod tests {
             b"*4\r\n$10\r\nKVPREFETCH\r\n$2\r\nw1\r\n$7\r\ndefault\r\n$32\r\n0123456789abcdef0123456789abcdef\r\n",
             b"*3\r\n$8\r\nKVSTATUS\r\n$7\r\ndefault\r\n$32\r\n0123456789abcdef0123456789abcdef\r\n",
             b"*3\r\n$7\r\nKVADMIN\r\n$4\r\nNVME\r\n$6\r\nREOPEN\r\n",
+            b"*4\r\n$7\r\nKVADMIN\r\n$9\r\nNAMESPACE\r\n$4\r\nINFO\r\n$7\r\ndefault\r\n",
+            b"*7\r\n$7\r\nKVADMIN\r\n$9\r\nNAMESPACE\r\n$10\r\nINVALIDATE\r\n$7\r\ndefault\r\n$34\r\n1.0123456789abcdef0123456789abcdef\r\n$1\r\n1\r\n$2\r\nid\r\n",
         ];
 
         for wire in tcp_forbidden_cmds {
@@ -1720,6 +1827,8 @@ mod tests {
             b"kvalloc w1 1 default 0 1\r\n",
             b"KVGOODBYE w1\r\n",
             b"KVADMIN NVME REOPEN\r\n",
+            b"KVADMIN NAMESPACE INFO default\r\n",
+            b"KVADMIN NAMESPACE INVALIDATE default\r\n",
             b"*2\r\n$9\r\nKVGOODBYE\r\n$2\r\nw1\r\n",
             b"*1\r\n$9\r\nKVGOODBYE\r\n",
             b"*2\r\n$7\r\nKVALLOC\r\n$3\r\nfoo\r\n",
@@ -1985,6 +2094,11 @@ mod tests {
             b"*6\r\n$7\r\nKVALLOC\r\n$4\r\nwkr1\r\n$1\r\n1\r\n$7\r\ndefault\r\n$1\r\n0\r\n$1\r\n1\r\n",
         );
         assert_eq!(alloc_raw, b"-ERR kv_disabled\r\n");
+        let request = b"*4\r\n$7\r\nKVADMIN\r\n$9\r\nNAMESPACE\r\n$4\r\nINFO\r\n$7\r\ndefault\r\n";
+        assert_eq!(
+            send_and_recv_frame(&mut client, request),
+            b"-ERR kv_disabled\r\n"
+        );
 
         shutdown.store(true, Ordering::SeqCst);
         handle.join().unwrap();
@@ -2056,6 +2170,61 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        // Admin commands use peer credentials without registering a worker on the admin socket.
+        let mut admin = StdUnixStream::connect(&sock_path).unwrap();
+        admin
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = |args: &[&[u8]]| {
+            let mut bytes = Vec::new();
+            encode_array_header(&mut bytes, args.len());
+            for arg in args {
+                encode_bulk_string(&mut bytes, arg);
+            }
+            send_and_recv_frame(&mut admin, &bytes)
+        };
+        let info = request(&[b"kvadmin", b"namespace", b"info", b"default"]);
+        let (Frame::Array(fields), _) = parse_frame(&info).unwrap().unwrap() else {
+            panic!("expected namespace info array");
+        };
+        assert_eq!(fields.len(), 5);
+        assert_eq!(*fields[2], Frame::BulkString(b"1"));
+        let Frame::BulkString(boot_token) = *fields[1] else {
+            panic!("expected a boot token");
+        };
+        assert!(matches!(
+            parse_frame(&request(&[
+                b"KVADMIN",
+                b"NAMESPACE",
+                b"INVALIDATE",
+                b"default",
+                boot_token,
+                b"18446744073709551616",
+                b"invalid-generation"
+            ]))
+            .unwrap()
+            .unwrap()
+            .0,
+            Frame::Error(_)
+        ));
+        let args: [&[u8]; 7] = [
+            b"KVADMIN",
+            b"NAMESPACE",
+            b"INVALIDATE",
+            b"default",
+            boot_token,
+            b"1",
+            b"wire-audit-id",
+        ];
+        let receipt = request(&args);
+        let (Frame::Array(fields), _) = parse_frame(&receipt).unwrap().unwrap() else {
+            panic!("expected namespace invalidation receipt");
+        };
+        assert_eq!(fields.len(), 4);
+        assert_eq!(*fields[2], Frame::BulkString(b"2"));
+        assert_eq!(*fields[3], Frame::BulkString(b"wire-audit-id"));
+        assert_eq!(request(&args), b"-ERR kv_namespace_conflict\r\n");
 
         // KVALLOC 1 slot -> returns [[epoch, 0, slot_idx, gen, lease_id, ttl]]
         let alloc_raw = send_and_recv_frame(
@@ -2154,6 +2323,15 @@ mod tests {
         for _ in 0..MUTATION_WORKERS {
             claim.recv_timeout(Duration::from_secs(2)).unwrap();
         }
+
+        let inspection = send_and_recv_frame(
+            &mut admin,
+            b"*4\r\n$7\r\nKVADMIN\r\n$9\r\nNAMESPACE\r\n$4\r\nINFO\r\n$7\r\ndefault\r\n",
+        );
+        assert!(
+            matches!(parse_frame(&inspection).unwrap(), Some((Frame::Array(fields), _))
+            if *fields[2] == Frame::BulkString(b"2"))
+        );
 
         let mut queued = StdUnixStream::connect(&sock_path).unwrap();
         queued

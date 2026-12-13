@@ -104,15 +104,15 @@ impl ShardedSwissTable {
     ///
     /// Acquires a short-lived read lock on the target cache-aligned shard (~1.5 ns).
     #[inline(always)]
-    pub fn lookup_checked(&self, hash: u64, now_sec: u32) -> Option<TableEntry> {
+    pub fn lookup_checked(&self, hash: u64, now_ms: u64) -> Option<TableEntry> {
         let idx = Self::shard_idx(hash);
         let shard = self.shards[idx].table.read();
-        shard.lookup_checked(hash, now_sec).map(|e| e.to_snapshot())
+        shard.lookup_checked(hash, now_ms).map(|e| e.to_snapshot())
     }
 
     /// Looks up the exact key with TTL validation.
     #[inline(always)]
-    pub fn lookup_key_checked(&self, hash: u64, key: &[u8], now: u32) -> Option<TableEntry> {
+    pub fn lookup_key_checked(&self, hash: u64, key: &[u8], now: u64) -> Option<TableEntry> {
         self.with_shard(hash, |shard| {
             shard
                 .lookup_key_checked(hash, key, now)
@@ -138,12 +138,12 @@ impl ShardedSwissTable {
         hash: u64,
         block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
     ) -> Option<SlabBlockId> {
         let idx = Self::shard_idx(hash);
         let mut shard = self.shards[idx].table.write();
         shard
-            .insert_with_ttl(hash, block_id, value_len, expire_at_secs)
+            .insert_with_ttl(hash, block_id, value_len, expires_at_ms)
             .ok()
             .flatten()
     }
@@ -156,12 +156,12 @@ impl ShardedSwissTable {
         key: &[u8],
         block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
     ) -> Option<SlabBlockId> {
         let idx = Self::shard_idx(hash);
         let mut shard = self.shards[idx].table.write();
         shard
-            .insert_with_ttl_and_key(hash, key, block_id, value_len, expire_at_secs)
+            .insert_with_ttl_and_key(hash, key, block_id, value_len, expires_at_ms)
             .ok()
             .flatten()
     }
@@ -192,12 +192,12 @@ impl ShardedSwissTable {
         hash: u64,
         block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
         value_type: u8,
     ) -> Result<Option<SlabBlockId>, ()> {
         let idx = Self::shard_idx(hash);
         let mut shard = self.shards[idx].table.write();
-        shard.insert_typed(hash, block_id, value_len, expire_at_secs, value_type)
+        shard.insert_typed(hash, block_id, value_len, expires_at_ms, value_type)
     }
 
     /// Inserts or updates a key entry with raw key bytes, explicit expiration timestamp, and value type.
@@ -209,12 +209,12 @@ impl ShardedSwissTable {
         key: &[u8],
         block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
         value_type: u8,
     ) -> Result<Option<SlabBlockId>, ()> {
         let idx = Self::shard_idx(hash);
         let mut shard = self.shards[idx].table.write();
-        shard.insert_typed_with_key(hash, key, block_id, value_len, expire_at_secs, value_type)
+        shard.insert_typed_with_key(hash, key, block_id, value_len, expires_at_ms, value_type)
     }
 
     /// Executes a closure holding the read lock on the shard responsible for `hash`.
@@ -313,26 +313,26 @@ impl ShardedSwissTable {
 
     /// Updates the TTL on an existing key in its designated shard.
     #[inline(always)]
-    pub fn update_ttl(&self, hash: u64, expire_at_secs: u32, now_sec: u32) -> bool {
+    pub fn update_ttl(&self, hash: u64, expires_at_ms: u64, now_ms: u64) -> bool {
         let idx = Self::shard_idx(hash);
         let mut shard = self.shards[idx].table.write();
-        shard.update_ttl(hash, expire_at_secs, now_sec)
+        shard.update_ttl(hash, expires_at_ms, now_ms)
     }
 
     /// Retrieves the remaining TTL in seconds (-2 missing/expired, -1 persistent, >=0 seconds).
     #[inline(always)]
-    pub fn get_ttl(&self, hash: u64, now_sec: u32) -> i64 {
+    pub fn get_ttl(&self, hash: u64, now_ms: u64) -> i64 {
         let idx = Self::shard_idx(hash);
         let shard = self.shards[idx].table.read();
-        shard.get_ttl(hash, now_sec)
+        shard.get_ttl(hash, now_ms)
     }
 
     /// Removes TTL, converting key into a persistent key.
     #[inline(always)]
-    pub fn persist(&self, hash: u64, now_sec: u32) -> bool {
+    pub fn persist(&self, hash: u64, now_ms: u64) -> bool {
         let idx = Self::shard_idx(hash);
         let mut shard = self.shards[idx].table.write();
-        shard.persist(hash, now_sec)
+        shard.persist(hash, now_ms)
     }
 
     /// Removes the exact key.
@@ -359,18 +359,18 @@ impl ShardedSwissTable {
         hash: u64,
         key: &[u8],
         expected_block_id: SlabBlockId,
-        expected_expire_at_secs: u32,
+        expected_expires_at_ms: u64,
         expected_generation: u64,
-        now_sec: u32,
+        now_ms: u64,
     ) -> Option<TableEntry> {
         self.with_shard_mut(hash, |shard| {
             shard.remove_key_if_expired(
                 hash,
                 key,
                 expected_block_id,
-                expected_expire_at_secs,
+                expected_expires_at_ms,
                 expected_generation,
-                now_sec,
+                now_ms,
             )
         })
     }
@@ -386,12 +386,12 @@ impl ShardedSwissTable {
         &self,
         hash: u64,
         key: &[u8],
-        now_sec: u32,
+        now_ms: u64,
         f: impl FnOnce(&HashEntry, &[u8]) -> R,
     ) -> Option<R> {
         let idx = Self::shard_idx(hash);
         let shard = self.shards[idx].table.read();
-        let (entry, value) = unsafe { Self::read_payload(&shard, hash, key, now_sec) }?;
+        let (entry, value) = unsafe { Self::read_payload(&shard, hash, key, now_ms) }?;
         Some(f(entry, value))
     }
 
@@ -404,7 +404,7 @@ impl ShardedSwissTable {
     pub unsafe fn with_read_lock_entries(
         &self,
         keys: &[(u64, &[u8])],
-        now_sec: u32,
+        now_ms: u64,
         mut visit: impl FnMut(Option<(&HashEntry, &[u8])>),
     ) {
         let selected = Self::select_shards(keys.iter().map(|&(hash, _)| hash));
@@ -414,7 +414,7 @@ impl ShardedSwissTable {
             let shard = guards[Self::shard_idx(hash)]
                 .as_ref()
                 .expect("affected shard is locked");
-            visit(unsafe { Self::read_payload(shard, hash, key, now_sec) });
+            visit(unsafe { Self::read_payload(shard, hash, key, now_ms) });
         }
     }
 
@@ -422,26 +422,26 @@ impl ShardedSwissTable {
         shard: &'a SwissTable,
         hash: u64,
         key: &[u8],
-        now_sec: u32,
+        now_ms: u64,
     ) -> Option<(&'a HashEntry, &'a [u8])> {
-        let entry = shard.lookup_key_checked(hash, key, now_sec)?;
+        let entry = shard.lookup_key_checked(hash, key, now_ms)?;
         let ptr = unsafe { kachedb_core::resolve_slot_ptr(entry.slab_block_id) }?;
         let slice = unsafe { std::slice::from_raw_parts(ptr, entry.value_len as usize) };
         Some((entry, slice))
     }
 
     /// Updates the TTL of the exact key.
-    pub fn update_key_ttl(&self, hash: u64, key: &[u8], expires: u32, now: u32) -> bool {
+    pub fn update_key_ttl(&self, hash: u64, key: &[u8], expires: u64, now: u64) -> bool {
         self.with_shard_mut(hash, |shard| shard.update_key_ttl(hash, key, expires, now))
     }
 
     /// Retrieves the remaining TTL of the exact key.
-    pub fn get_key_ttl(&self, hash: u64, key: &[u8], now: u32) -> i64 {
+    pub fn get_key_ttl(&self, hash: u64, key: &[u8], now: u64) -> i64 {
         self.with_shard(hash, |shard| shard.get_key_ttl(hash, key, now))
     }
 
     /// Removes TTL from the exact key.
-    pub fn persist_key(&self, hash: u64, key: &[u8], now: u32) -> bool {
+    pub fn persist_key(&self, hash: u64, key: &[u8], now: u64) -> bool {
         self.with_shard_mut(hash, |shard| shard.persist_key(hash, key, now))
     }
 
@@ -501,12 +501,12 @@ impl ShardedSwissTable {
     pub unsafe fn snapshot_shard_with_payloads(
         &self,
         shard_idx: usize,
-        now_sec: u32,
+        now_ms: u64,
     ) -> Result<Vec<SnapshotPayloadEntry>, kachedb_core::CoreError> {
         let Some(shard) = self.shards.get(shard_idx) else {
             return Ok(Vec::new());
         };
-        unsafe { shard.table.read().live_entries_with_payloads(now_sec) }
+        unsafe { shard.table.read().live_entries_with_payloads(now_ms) }
     }
 
     /// Schedules deadlines from a restored table before workers start accepting commands.
@@ -536,7 +536,7 @@ impl ShardedSwissTable {
         pattern: Option<&CompiledPattern<'_>>,
         count: usize,
         type_filter: Option<u8>,
-        now_sec: u32,
+        now_ms: u64,
         mut on_key: impl FnMut(&[u8]),
     ) -> u64 {
         let count = count.clamp(1, MAX_SCAN_COUNT);
@@ -566,7 +566,7 @@ impl ShardedSwissTable {
                         local_cursor,
                         pattern,
                         type_filter,
-                        now_sec,
+                        now_ms,
                         &mut on_key,
                     );
                     local_cursor = next_bit_reversed_cursor(local_cursor, cap);
@@ -642,7 +642,7 @@ mod tests {
                 assert_eq!(shard.key_bytes(entry), update.key);
                 assert_eq!(entry.slab_block_id, update.slab_block_id);
                 assert_eq!(entry.value_type, crate::VALUE_TYPE_STRING);
-                assert_eq!(entry.expire_at_secs, 0);
+                assert_eq!(entry.expires_at_ms, 0);
             }
         });
     }
@@ -817,7 +817,7 @@ mod tests {
             expected_all.insert(k.clone());
             expected_hashes.insert(k);
         }
-        // Also insert an already-expired key at expire_at = 50 (now_sec = 100)
+        // Also insert an already-expired key at expire_at = 50 (now_ms = 100)
         let exp_key = b"user:expired";
         table.insert_with_ttl_and_key(hash_key(exp_key), exp_key, SlabBlockId::new(3, 1), 16, 50);
 

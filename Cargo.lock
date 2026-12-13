@@ -403,6 +403,7 @@ name = "kachedb-cli"
 version = "0.6.0"
 dependencies = [
  "crc32fast",
+ "getrandom 0.3.4",
  "kachedb-proto-resp",
 ]
 
@@ -444,6 +445,7 @@ dependencies = [
  "blake3",
  "crc32fast",
  "crossbeam-channel",
+ "getrandom 0.3.4",
  "kachedb-nvme",
  "kachedb-proto-tensor",
  "kachedb-radix",

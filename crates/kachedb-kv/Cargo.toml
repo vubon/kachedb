@@ -18,3 +18,4 @@ smallvec             = { workspace = true }
 ahash                = { workspace = true }
 thiserror            = { workspace = true }
 log                  = { workspace = true }
+getrandom            = "0.3.4"

@@ -117,6 +117,7 @@ pub struct KvControlConfig {
     pub kv_metadata_max_mb: usize,
     /// Maximum concurrent authenticated worker sessions (default: `256`).
     pub kv_max_sessions: usize,
+    pub kv_max_namespaces: usize,
     /// Maximum concurrent active/quarantined slot leases (default: `65536`).
     pub kv_max_active_leases: usize,
     /// Default slot lease TTL in milliseconds (default: `30000`, min `100`).
@@ -155,6 +156,7 @@ impl Default for KvControlConfig {
             kv_ram_promotion_reserve_pct: 10,
             kv_metadata_max_mb: 256,
             kv_max_sessions: 256,
+            kv_max_namespaces: 1024,
             kv_max_active_leases: 65_536,
             kv_lease_ttl_ms: 30_000,
             kv_nvme_enabled: false,
@@ -235,6 +237,9 @@ impl KvControlConfig {
             return Err("kv-metadata-max-mb must be >= 1".to_string());
         }
 
+        if self.kv_max_namespaces == 0 {
+            return Err("kv-max-namespaces must be >= 1".to_string());
+        }
         if self.kv_max_sessions == 0 {
             return Err("kv-max-sessions must be >= 1".to_string());
         }
@@ -595,6 +600,11 @@ impl ServerConfig {
                         .parse::<usize>()
                         .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
                 }
+                "kv-max-namespaces" | "kv_max_namespaces" => {
+                    self.kv.kv_max_namespaces = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {key} '{value}' on line {}", line_num + 1))?;
+                }
                 "kv-max-sessions" | "kv_max_sessions" => {
                     self.kv.kv_max_sessions = value
                         .parse::<usize>()
@@ -804,6 +814,12 @@ impl ServerConfig {
                     config.kv.kv_metadata_max_mb = args[i + 1]
                         .parse()
                         .map_err(|_| format!("invalid --kv-metadata-max-mb '{}'", args[i + 1]))?;
+                    i += 2;
+                }
+                "--kv-max-namespaces" if i + 1 < args.len() => {
+                    config.kv.kv_max_namespaces = args[i + 1]
+                        .parse()
+                        .map_err(|_| format!("invalid --kv-max-namespaces '{}'", args[i + 1]))?;
                     i += 2;
                 }
                 "--kv-max-sessions" if i + 1 < args.len() => {
@@ -1043,6 +1059,7 @@ fn print_help() {
          --kv-ram-low-watermark <P>  RAM low watermark percentage (default: 65)
          --kv-ram-promotion-reserve-pct <P> Promotion reserve percentage (default: 10)
          --kv-metadata-max-mb <MB> Maximum KV manifest metadata budget in MB (default: 256)
+         --kv-max-namespaces <N>   Maximum KV namespaces registered per boot (default: 1024)
          --kv-max-sessions <N>     Maximum concurrent KV worker sessions (default: 256)
          --kv-max-active-leases <N> Maximum concurrent KV read/write leases (default: 65536)
          --kv-lease-ttl-ms <MS>    KV lease TTL in milliseconds (default: 30000)
@@ -1175,6 +1192,7 @@ snapshot-encryption-key-file /tmp/kachedb.key
         assert_eq!(cfg.kv.kv_ram_promotion_reserve_pct, 10);
         assert_eq!(cfg.kv.kv_metadata_max_mb, 256);
         assert_eq!(cfg.kv.kv_max_sessions, 256);
+        assert_eq!(cfg.kv.kv_max_namespaces, 1024);
         assert_eq!(cfg.kv.kv_max_active_leases, 65_536);
         assert_eq!(cfg.kv.kv_lease_ttl_ms, 30_000);
         assert!(!cfg.kv.kv_nvme_enabled);
@@ -1202,6 +1220,7 @@ kv-ram-low-watermark 70
 kv-ram-promotion-reserve-pct 15
 kv-metadata-max-mb 128
 kv-max-sessions 64
+kv-max-namespaces 512
 kv-max-active-leases 4096
 kv-lease-ttl-ms 15000
 kv-nvme-enabled yes
@@ -1229,6 +1248,7 @@ kv-nvme-max-inflight-mb 128
         assert_eq!(parsed.kv.kv_ram_promotion_reserve_pct, 15);
         assert_eq!(parsed.kv.kv_metadata_max_mb, 128);
         assert_eq!(parsed.kv.kv_max_sessions, 64);
+        assert_eq!(parsed.kv.kv_max_namespaces, 512);
         assert_eq!(parsed.kv.kv_max_active_leases, 4096);
         assert_eq!(parsed.kv.kv_lease_ttl_ms, 15_000);
         assert!(parsed.kv.kv_nvme_enabled);

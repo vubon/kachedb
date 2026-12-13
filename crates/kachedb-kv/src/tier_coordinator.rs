@@ -167,6 +167,18 @@ impl ClassClockRing {
     }
 }
 
+#[derive(Default)]
+struct SpillProgress {
+    submitted: usize,
+    reclaimed: usize,
+}
+
+impl SpillProgress {
+    fn total(&self) -> usize {
+        self.submitted + self.reclaimed
+    }
+}
+
 pub(crate) fn spawn_coordinator_worker(inner: &Arc<KvCoordinatorInner>) -> Option<JoinHandle<()>> {
     inner.arena_mgr.as_ref()?;
     let weak_inner = Arc::downgrade(inner);
@@ -307,12 +319,14 @@ impl KvCoordinatorInner {
     pub(crate) fn lookup_live_manifest_any_version(
         &self,
         namespace: &str,
+        namespace_generation: u64,
         key_digest: [u8; 32],
     ) -> Option<Arc<BlockManifest>> {
         let shard_idx = (key_digest[0] as usize) & (NUM_MANIFEST_SHARDS - 1);
         let map = self.shards[shard_idx].map.read();
         let k1 = ManifestKey {
             namespace: namespace.to_string(),
+            namespace_generation,
             key_version: 1,
             key_digest,
         };
@@ -323,6 +337,7 @@ impl KvCoordinatorInner {
         }
         let k2 = ManifestKey {
             namespace: k1.namespace,
+            namespace_generation,
             key_version: 2,
             key_digest,
         };
@@ -344,6 +359,8 @@ impl KvCoordinatorInner {
         st: &mut BlockEntryState,
         detached: &mut DetachedResources,
     ) {
+        let namespace_retired = entry.namespace_retired();
+        st.superseded |= namespace_retired;
         let invalid = matches!(st.location, BlockLocation::InvalidRam(_));
         if st.retired_finalized
             || !st.hold_ids.is_empty()
@@ -363,6 +380,9 @@ impl KvCoordinatorInner {
             BlockLocation::Ram(ram) | BlockLocation::InvalidRam(ram) => {
                 let c = ram.slab_class.as_u8() as usize;
                 let stride = ram.slab_class.slot_stride();
+                if namespace_retired {
+                    self.metrics.namespace_retired_ram_bytes.fetch_add(stride);
+                }
                 self.metrics.tier2_blocks.fetch_sub_sat(1);
                 self.metrics.tier2_bytes.fetch_sub_sat(stride);
                 self.metrics.tier2_class_blocks[c].fetch_sub_sat(1);
@@ -377,6 +397,11 @@ impl KvCoordinatorInner {
             }
             BlockLocation::Nvme(nvme_arc) => {
                 let disk_stride = nvme_arc.disk_slot_stride();
+                if namespace_retired {
+                    self.metrics
+                        .namespace_retired_nvme_bytes
+                        .fetch_add(disk_stride);
+                }
                 self.metrics.tier3_blocks.fetch_sub_sat(1);
                 self.metrics.tier3_bytes.fetch_sub_sat(disk_stride);
                 detached.nvme_arcs.push(nvme_arc);
@@ -405,10 +430,16 @@ impl KvCoordinatorInner {
         }
 
         let active_epoch = self.nvme_store.as_ref().and_then(|s| s.active_epoch());
+        let generation = self
+            .namespaces
+            .get(namespace)
+            .map_or(0, |ns| ns.generation());
         let mut out = Vec::with_capacity(logical_key_digests.len());
 
         for &digest in logical_key_digests {
-            let Some(manifest) = self.lookup_live_manifest_any_version(namespace, digest) else {
+            let Some(manifest) =
+                self.lookup_live_manifest_any_version(namespace, generation, digest)
+            else {
                 out.push(KvBlockTierStatus::Miss);
                 continue;
             };
@@ -465,7 +496,8 @@ impl KvCoordinatorInner {
         logical_key_digests: &[[u8; 32]],
     ) -> Result<PrefetchReply, KvError> {
         let mgr = self.require_arena_mgr()?;
-        let _ = self.resolve_session(peer, session_id, Some(namespace))?;
+        let (_, ns) = self.resolve_namespace_session(peer, session_id, namespace)?;
+        let generation = ns.generation();
         if logical_key_digests.len() > MAX_KV_BATCH_ITEMS {
             return Err(KvError::BatchLimitExceeded);
         }
@@ -474,7 +506,9 @@ impl KvCoordinatorInner {
         let now_ns = self.now_mono_ns();
 
         for &digest in logical_key_digests {
-            let Some(manifest) = self.lookup_live_manifest_any_version(namespace, digest) else {
+            let Some(manifest) =
+                self.lookup_live_manifest_any_version(namespace, generation, digest)
+            else {
                 reply.missing += 1;
                 continue;
             };
@@ -501,6 +535,11 @@ impl KvCoordinatorInner {
             }
 
             let decision = {
+                let active = ns.active.read();
+                if active.id != generation {
+                    reply.missing += 1;
+                    continue;
+                }
                 let mut guards: Vec<_> = block_entries.iter().map(|e| e.state.lock()).collect();
                 let mut any_obsolete_promoting = false;
 
@@ -817,7 +856,9 @@ impl KvCoordinatorInner {
         detached.ram_writing.push((ram_slot_ref, slab_class));
         {
             // Lock order: `entry.state` (L4) -> `backend_state.read()` (L5) (`§3.3`).
+            let active = entry.namespace.active.read();
             let mut st = entry.state.lock();
+            st.superseded |= active.id != entry.namespace_generation;
             if st.in_flight_op_id == Some(op_id) {
                 st.in_flight_op_id = None;
                 if let BlockLocation::Promoting { nvme, op_id: cur } =
@@ -830,7 +871,9 @@ impl KvCoordinatorInner {
                             .as_ref()
                             .is_some_and(|active| Arc::ptr_eq(active, nvme.epoch()))
                     });
-                    if cur == op_id && !st.superseded && epoch_still_active {
+                    if active.id != entry.namespace_generation
+                        || (cur == op_id && !st.superseded && epoch_still_active)
+                    {
                         st.location = BlockLocation::Nvme(nvme);
                     } else {
                         let disk_stride = nvme.disk_slot_stride();
@@ -862,8 +905,10 @@ impl KvCoordinatorInner {
         let now_ns = self.now_mono_ns();
 
         {
+            let active = entry.namespace.active.read();
             // Lock order: `entry.state` (L4) -> `backend_state.read()` (L5) -> `allocator` (L6) (`§3.3`).
             let mut st = entry.state.lock();
+            st.superseded |= active.id != entry.namespace_generation;
             let backend_guard = self.nvme_store.as_ref().map(|s| s.backend_state().read());
             if backend_guard
                 .as_ref()
@@ -882,6 +927,14 @@ impl KvCoordinatorInner {
                     res,
                     std::mem::replace(&mut st.location, BlockLocation::Empty),
                 ) {
+                    (_, BlockLocation::Promoting { nvme, .. })
+                        if active.id != entry.namespace_generation =>
+                    {
+                        st.location = BlockLocation::Nvme(nvme);
+                        detached
+                            .ram_writing
+                            .push((ticket.ram_slot_ref, ticket.slab_class));
+                    }
                     (
                         Ok(comp),
                         BlockLocation::Promoting {
@@ -1045,12 +1098,13 @@ impl KvCoordinatorInner {
             if evicted >= needed {
                 break;
             }
-            let candidates = self.class_rings[ring_idx]
+            let mut candidates = self.class_rings[ring_idx]
                 .lock()
                 .next_batch(CLOCK_SCAN_BATCH_K);
             if candidates.is_empty() {
                 break;
             }
+            candidates.sort_by_cached_key(|entry| !entry.namespace_retired());
 
             let mut detached = DetachedResources::default();
             let mut batch_evicted = 0usize;
@@ -1071,6 +1125,12 @@ impl KvCoordinatorInner {
                 }
                 if st.in_flight_op_id.is_some() {
                     inflight_seen += 1;
+                    continue;
+                }
+                if entry.namespace_retired() {
+                    st.superseded = true;
+                    self.try_finalize_if_retired_into(&entry, &mut st, &mut detached);
+                    batch_evicted += 1;
                     continue;
                 }
                 if entry.clock_ref.swap(false, Ordering::Relaxed) {
@@ -1123,12 +1183,13 @@ impl KvCoordinatorInner {
         let max_batches = ring_len.div_ceil(CLOCK_SCAN_BATCH_K).max(1) * 2;
 
         for _ in 0..max_batches {
-            let candidates = self.class_rings[ring_idx]
+            let mut candidates = self.class_rings[ring_idx]
                 .lock()
                 .next_batch(CLOCK_SCAN_BATCH_K);
             if candidates.is_empty() {
                 return false;
             }
+            candidates.sort_by_cached_key(|entry| !entry.namespace_retired());
             let mut detached = DetachedResources::default();
             let mut inflight_seen = 0usize;
             let mut evicted = false;
@@ -1144,6 +1205,12 @@ impl KvCoordinatorInner {
                 if st.in_flight_op_id.is_some() {
                     inflight_seen += 1;
                     continue;
+                }
+                if entry.namespace_retired() {
+                    st.superseded = true;
+                    self.try_finalize_if_retired_into(&entry, &mut st, &mut detached);
+                    evicted = true;
+                    break;
                 }
                 if entry.clock_ref.swap(false, Ordering::Relaxed) {
                     continue;
@@ -1178,27 +1245,35 @@ impl KvCoordinatorInner {
         slab_class: KvSlabClass,
         target_spills: usize,
     ) -> usize {
-        if target_spills == 0 {
-            return 0;
+        self.make_ram_available(slab_class, target_spills).submitted
+    }
+
+    fn make_ram_available(
+        self: &Arc<Self>,
+        slab_class: KvSlabClass,
+        target_slots: usize,
+    ) -> SpillProgress {
+        if target_slots == 0 {
+            return SpillProgress::default();
         }
         let (Some(mgr), Some(store)) = (self.arena_mgr.as_ref(), self.nvme_store.as_ref()) else {
-            return 0;
+            return SpillProgress::default();
         };
         if store.active_epoch().is_none() {
             self.sync_nvme_reserve_and_retirement();
-            return 0;
+            return SpillProgress::default();
         }
 
         let ring_idx = slab_class.as_u8() as usize;
         let ring_len = self.class_rings[ring_idx].lock().len();
         if ring_len == 0 {
-            return 0;
+            return SpillProgress::default();
         }
         let max_batches = ring_len.div_ceil(CLOCK_SCAN_BATCH_K).max(1) * 2;
-        let mut submitted = 0usize;
+        let mut progress = SpillProgress::default();
 
         'batches: for _ in 0..max_batches {
-            if submitted >= target_spills {
+            if progress.total() >= target_slots {
                 break;
             }
             let candidates = self.class_rings[ring_idx]
@@ -1208,6 +1283,25 @@ impl KvCoordinatorInner {
                 break;
             }
 
+            // Reclaim retired slots in the inspected batch before choosing any live spill source.
+            let mut detached = DetachedResources::default();
+            for entry in &candidates {
+                if progress.total() >= target_slots {
+                    break;
+                }
+                if entry.namespace_retired() {
+                    let mut st = entry.state.lock();
+                    if matches!(st.location, BlockLocation::Ram(_))
+                        && st.hold_ids.is_empty()
+                        && st.in_flight_op_id.is_none()
+                    {
+                        self.try_finalize_if_retired_into(entry, &mut st, &mut detached);
+                        progress.reclaimed += 1;
+                    }
+                }
+            }
+            detached.reclaim(self);
+
             let mut batch_submitted = 0usize;
             let mut pinned_seen = 0usize;
             let mut inflight_seen = 0usize;
@@ -1215,13 +1309,16 @@ impl KvCoordinatorInner {
             let mut stop_batches = false;
 
             for entry in candidates {
-                if submitted + batch_submitted >= target_spills {
+                if progress.total() + batch_submitted >= target_slots {
                     break;
                 }
 
                 let eligible = {
                     let st = entry.state.lock();
-                    if st.superseded || !matches!(st.location, BlockLocation::Ram(_)) {
+                    if st.superseded
+                        || entry.namespace_retired()
+                        || !matches!(st.location, BlockLocation::Ram(_))
+                    {
                         false
                     } else if !st.hold_ids.is_empty() {
                         pinned_seen += 1;
@@ -1265,8 +1362,10 @@ impl KvCoordinatorInner {
                 };
 
                 let claimed: Option<(u64, RamSlotHandle)> = {
+                    let active = entry.namespace.active.read();
                     let mut st = entry.state.lock();
                     if !st.superseded
+                        && active.id == entry.namespace_generation
                         && st.hold_ids.is_empty()
                         && st.in_flight_op_id.is_none()
                         && let BlockLocation::Ram(ram) = st.location
@@ -1371,13 +1470,13 @@ impl KvCoordinatorInner {
                     self.metrics.evict_noprogress_queue_full.fetch_add(1);
                 }
             }
-            submitted += batch_submitted;
+            progress.submitted += batch_submitted;
             if stop_batches {
                 break 'batches;
             }
         }
 
-        submitted
+        progress
     }
 
     fn rollback_failed_spill_submit(
@@ -1427,8 +1526,10 @@ impl KvCoordinatorInner {
         let mut reverted_to_ram = false;
 
         {
+            let active = entry.namespace.active.read();
             // Lock order: `entry.state` (L4) -> `backend_state.read()` (L5) (`C-04`, §3.3).
             let mut st = entry.state.lock();
+            st.superseded |= active.id != entry.namespace_generation;
             let backend = store.backend_state().read();
 
             if st.in_flight_op_id != Some(op_id) {
@@ -1577,7 +1678,10 @@ impl KvCoordinatorInner {
             } else {
                 true
             };
-            if obsolete
+            if obsolete && entry.namespace_retired() {
+                self.try_finalize_if_retired_into(&entry, &mut st, &mut detached);
+                detached_count += 1;
+            } else if obsolete
                 && let BlockLocation::Nvme(old_h) =
                     std::mem::replace(&mut st.location, BlockLocation::Empty)
             {
@@ -1607,7 +1711,7 @@ impl KvCoordinatorInner {
             return false;
         };
 
-        let mut more_work = false;
+        let mut more_work = self.run_namespace_retirement_tick();
         let nvme_active = self.is_nvme_active();
         mgr.set_nvme_active(nvme_active);
 
@@ -1667,9 +1771,8 @@ impl KvCoordinatorInner {
             }
             if let Ok(class) = KvSlabClass::try_from(idx as u8) {
                 let deficit = (target - eff_free) as usize;
-                let submitted =
-                    self.submit_spills_for_class(class, deficit.min(CLOCK_SCAN_BATCH_K));
-                if submitted > 0 && submitted < deficit {
+                let progress = self.make_ram_available(class, deficit.min(CLOCK_SCAN_BATCH_K));
+                if progress.total() > 0 && progress.total() < deficit {
                     more_work = true;
                 }
             }
@@ -1700,13 +1803,13 @@ impl KvCoordinatorInner {
                 && let Ok(class) = KvSlabClass::try_from(idx as u8)
             {
                 let to_spill = (eff_used - target_used) as usize;
-                let submitted =
-                    self.submit_spills_for_class(class, to_spill.min(CLOCK_SCAN_BATCH_K));
-                let new_eff_used =
-                    used.saturating_sub(self.inflight_spills_by_class[idx].load() as u32);
+                let progress = self.make_ram_available(class, to_spill.min(CLOCK_SCAN_BATCH_K));
+                let new_eff_used = used
+                    .saturating_sub(progress.reclaimed as u32)
+                    .saturating_sub(self.inflight_spills_by_class[idx].load() as u32);
                 if new_eff_used <= target_used {
                     self.watermark_draining[idx].store(false, Ordering::Relaxed);
-                } else if submitted > 0 {
+                } else if progress.total() > 0 {
                     more_work = true;
                 }
             }

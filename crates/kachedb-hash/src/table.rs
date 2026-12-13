@@ -177,7 +177,7 @@ pub struct SwissTable {
     capacity: usize,
     /// Incremental cursor for idle-time tombstone compaction (Improvement 3).
     compact_cursor: usize,
-    /// Shard-local overflow storage for keys exceeding `INLINE_KEY_CAPACITY` (40 bytes).
+    /// Shard-local overflow storage for keys exceeding `INLINE_KEY_CAPACITY`.
     overflow_keys: HashMap<usize, Box<[u8]>>,
 }
 
@@ -293,7 +293,7 @@ impl SwissTable {
         self.insert_with_ttl_and_key(key_hash, key, slab_block_id, value_len, 0)
     }
 
-    /// Inserts a key-hash and slab descriptor with an explicit expiration timestamp (in epoch seconds).
+    /// Inserts a key-hash and slab descriptor with an explicit expiration timestamp (in epoch milliseconds).
     ///
     /// Single-pass probe: Returns `Ok(Some(old_block_id))` if updated in place,
     /// or `Ok(None)` if inserted as a new entry.
@@ -303,13 +303,13 @@ impl SwissTable {
         key_hash: u64,
         slab_block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
     ) -> Result<Option<SlabBlockId>, ()> {
         self.insert_typed(
             key_hash,
             slab_block_id,
             value_len,
-            expire_at_secs,
+            expires_at_ms,
             crate::entry::VALUE_TYPE_STRING,
         )
     }
@@ -322,14 +322,14 @@ impl SwissTable {
         key: &[u8],
         slab_block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
     ) -> Result<Option<SlabBlockId>, ()> {
         self.insert_typed_with_key(
             key_hash,
             key,
             slab_block_id,
             value_len,
-            expire_at_secs,
+            expires_at_ms,
             crate::entry::VALUE_TYPE_STRING,
         )
     }
@@ -344,7 +344,7 @@ impl SwissTable {
         key_hash: u64,
         slab_block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
         value_type: u8,
     ) -> Result<Option<SlabBlockId>, ()> {
         let existing = self.unique_hash_slot(key_hash)?;
@@ -352,7 +352,7 @@ impl SwissTable {
             key_hash,
             slab_block_id,
             value_len,
-            expire_at_secs,
+            expires_at_ms,
             value_type,
         );
         if let Some(slot) = existing {
@@ -368,7 +368,7 @@ impl SwissTable {
         key: &[u8],
         slab_block_id: SlabBlockId,
         value_len: u32,
-        expire_at_secs: u32,
+        expires_at_ms: u64,
         value_type: u8,
     ) -> Result<Option<SlabBlockId>, ()> {
         if key.len() > crate::entry::MAX_KEY_LEN {
@@ -378,7 +378,7 @@ impl SwissTable {
             key_hash,
             slab_block_id,
             value_len,
-            expire_at_secs,
+            expires_at_ms,
             value_type,
         );
         self.insert_entry(entry, Some(key))
@@ -467,7 +467,7 @@ impl SwissTable {
         let old_block = entry.slab_block_id;
         entry.slab_block_id = value.slab_block_id;
         entry.value_len = value.value_len;
-        entry.expire_at_secs = value.expire_at_secs;
+        entry.expires_at_ms = value.expires_at_ms;
         entry.value_type = value.value_type;
         entry.clear_accessed();
         old_block
@@ -523,19 +523,19 @@ impl SwissTable {
 
     /// Looks up an unambiguous digest, rejecting expired entries.
     #[inline(always)]
-    pub fn lookup_checked(&self, key_hash: u64, now_secs: u32) -> Option<&HashEntry> {
-        self.lookup_slot(self.unique_hash_slot(key_hash).ok().flatten()?, now_secs)
+    pub fn lookup_checked(&self, key_hash: u64, now_ms: u64) -> Option<&HashEntry> {
+        self.lookup_slot(self.unique_hash_slot(key_hash).ok().flatten()?, now_ms)
     }
 
     /// Looks up the exact key, rejecting expired entries.
     #[inline(always)]
-    pub fn lookup_key_checked(&self, hash: u64, key: &[u8], now_secs: u32) -> Option<&HashEntry> {
-        self.lookup_slot(self.key_slot(hash, key)?, now_secs)
+    pub fn lookup_key_checked(&self, hash: u64, key: &[u8], now_ms: u64) -> Option<&HashEntry> {
+        self.lookup_slot(self.key_slot(hash, key)?, now_ms)
     }
 
-    fn lookup_slot(&self, slot: usize, now_secs: u32) -> Option<&HashEntry> {
+    fn lookup_slot(&self, slot: usize, now_ms: u64) -> Option<&HashEntry> {
         let entry = &self.entries[slot];
-        if entry.is_expired(now_secs) {
+        if entry.is_expired(now_ms) {
             return None;
         }
         entry.mark_accessed();
@@ -543,54 +543,54 @@ impl SwissTable {
     }
 
     /// Updates the expiration of an unambiguous digest.
-    pub fn update_ttl(&mut self, key_hash: u64, expire_at_secs: u32, now_secs: u32) -> bool {
+    pub fn update_ttl(&mut self, key_hash: u64, expires_at_ms: u64, now_ms: u64) -> bool {
         let slot = self.unique_hash_slot(key_hash).ok().flatten();
-        self.set_ttl(slot, expire_at_secs, now_secs, false)
+        self.set_ttl(slot, expires_at_ms, now_ms, false)
     }
 
     /// Updates the expiration of the exact key.
-    pub fn update_key_ttl(&mut self, hash: u64, key: &[u8], expires: u32, now: u32) -> bool {
+    pub fn update_key_ttl(&mut self, hash: u64, key: &[u8], expires: u64, now: u64) -> bool {
         let slot = self.key_slot(hash, key);
         self.set_ttl(slot, expires, now, false)
     }
 
     /// Returns the remaining TTL, -1 for a persistent key, or -2 for a missing or expired key.
-    pub fn get_ttl(&self, key_hash: u64, now_secs: u32) -> i64 {
-        Self::remaining_ttl(self.lookup_checked(key_hash, now_secs), now_secs)
+    pub fn get_ttl(&self, key_hash: u64, now_ms: u64) -> i64 {
+        Self::remaining_ttl(self.lookup_checked(key_hash, now_ms), now_ms)
     }
 
     /// Returns the remaining TTL for the exact key.
-    pub fn get_key_ttl(&self, hash: u64, key: &[u8], now: u32) -> i64 {
+    pub fn get_key_ttl(&self, hash: u64, key: &[u8], now: u64) -> i64 {
         Self::remaining_ttl(self.lookup_key_checked(hash, key, now), now)
     }
 
-    fn remaining_ttl(entry: Option<&HashEntry>, now: u32) -> i64 {
+    fn remaining_ttl(entry: Option<&HashEntry>, now: u64) -> i64 {
         match entry {
-            Some(entry) if entry.expire_at_secs == 0 => -1,
-            Some(entry) => i64::from(entry.expire_at_secs - now),
+            Some(entry) if entry.expires_at_ms == 0 => -1,
+            Some(entry) => i64::try_from(entry.expires_at_ms - now).unwrap_or(i64::MAX),
             None => -2,
         }
     }
 
     /// Removes the TTL of an unambiguous digest.
-    pub fn persist(&mut self, key_hash: u64, now_secs: u32) -> bool {
+    pub fn persist(&mut self, key_hash: u64, now_ms: u64) -> bool {
         let slot = self.unique_hash_slot(key_hash).ok().flatten();
-        self.set_ttl(slot, 0, now_secs, true)
+        self.set_ttl(slot, 0, now_ms, true)
     }
 
     /// Removes the TTL from the exact key.
-    pub fn persist_key(&mut self, hash: u64, key: &[u8], now: u32) -> bool {
+    pub fn persist_key(&mut self, hash: u64, key: &[u8], now: u64) -> bool {
         let slot = self.key_slot(hash, key);
         self.set_ttl(slot, 0, now, true)
     }
 
-    fn set_ttl(&mut self, slot: Option<usize>, expires: u32, now: u32, has_ttl: bool) -> bool {
+    fn set_ttl(&mut self, slot: Option<usize>, expires: u64, now: u64, has_ttl: bool) -> bool {
         let Some(slot) = slot else { return false };
         let entry = &mut self.entries[slot];
-        if entry.is_expired(now) || (has_ttl && entry.expire_at_secs == 0) {
+        if entry.is_expired(now) || (has_ttl && entry.expires_at_ms == 0) {
             return false;
         }
-        entry.expire_at_secs = expires;
+        entry.expires_at_ms = expires;
         entry.mark_accessed();
         true
     }
@@ -631,27 +631,27 @@ impl SwissTable {
     /// Removes the exact key only if:
     /// 1. Its key and hash match.
     /// 2. Its slab block ID matches `expected_block_id`.
-    /// 3. Its expiration deadline matches `expected_expire_at_secs` and `expire_at_secs > 0`.
-    /// 4. Current epoch seconds `now_sec >= expire_at_secs` (is due).
+    /// 3. Its expiration deadline matches `expected_expires_at_ms` and `expires_at_ms > 0`.
+    /// 4. Current epoch milliseconds `now_ms >= expires_at_ms` (is due).
     /// 5. Its slab block generation matches `expected_generation` (not reused).
     pub fn remove_key_if_expired(
         &mut self,
         hash: u64,
         key: &[u8],
         expected_block_id: SlabBlockId,
-        expected_expire_at_secs: u32,
+        expected_expires_at_ms: u64,
         expected_generation: u64,
-        now_sec: u32,
+        now_ms: u64,
     ) -> Option<TableEntry> {
         let slot = self.key_slot(hash, key)?;
         let entry = &self.entries[slot];
         if entry.slab_block_id != expected_block_id {
             return None;
         }
-        if entry.expire_at_secs == 0 || entry.expire_at_secs != expected_expire_at_secs {
+        if entry.expires_at_ms == 0 || entry.expires_at_ms != expected_expires_at_ms {
             return None;
         }
-        if now_sec < entry.expire_at_secs {
+        if now_ms < entry.expires_at_ms {
             return None;
         }
         if kachedb_core::registry::get_slot_generation(expected_block_id)
@@ -737,11 +737,11 @@ impl SwissTable {
     /// Indexed payloads must be live, sized correctly, and immutable for this borrow.
     pub(crate) unsafe fn live_entries_with_payloads(
         &self,
-        now_sec: u32,
+        now_ms: u64,
     ) -> Result<Vec<SnapshotPayloadEntry>, kachedb_core::CoreError> {
         let mut res = Vec::with_capacity(self.count);
         for (idx, entry) in self.entries.iter().enumerate() {
-            if matches!(self.ctrl[idx], CTRL_EMPTY | CTRL_DELETED) || entry.is_expired(now_sec) {
+            if matches!(self.ctrl[idx], CTRL_EMPTY | CTRL_DELETED) || entry.is_expired(now_ms) {
                 continue;
             }
             let ptr = unsafe { kachedb_core::resolve_slot_ptr(entry.slab_block_id) }.ok_or(
@@ -763,7 +763,7 @@ impl SwissTable {
                 has_key: entry.has_key(),
                 value_type: entry.value_type,
                 val_bytes,
-                expire_at: entry.expire_at_secs,
+                expires_at_ms: entry.expires_at_ms,
             });
         }
         Ok(res)
@@ -773,13 +773,13 @@ impl SwissTable {
         for (idx, entry) in self.entries.iter().enumerate() {
             if !matches!(self.ctrl[idx], CTRL_EMPTY | CTRL_DELETED)
                 && entry.has_key()
-                && entry.expire_at_secs != 0
+                && entry.expires_at_ms != 0
             {
                 wheel.schedule_key(
                     entry.key_hash,
                     self.key_bytes_at(idx),
                     entry.slab_block_id,
-                    entry.expire_at_secs,
+                    entry.expires_at_ms,
                 );
             }
         }
@@ -805,7 +805,7 @@ impl SwissTable {
         cursor: usize,
         pattern: Option<&CompiledPattern<'_>>,
         type_filter: Option<u8>,
-        now_secs: u32,
+        now_ms: u64,
         mut on_key: impl FnMut(&[u8]),
     ) -> usize {
         if self.count == 0 || self.capacity == 0 {
@@ -830,7 +830,7 @@ impl SwissTable {
                         if !entry.has_key() {
                             continue;
                         }
-                        if now_secs != 0 && entry.is_expired(now_secs) {
+                        if now_ms != 0 && entry.is_expired(now_ms) {
                             continue;
                         }
                         if let Some(expected_type) = type_filter {
@@ -1251,9 +1251,17 @@ mod tests {
     #[test]
     fn test_inline_sso_and_overflow_key_storage_all_lengths() {
         let mut t = SwissTable::with_capacity(64);
-        for (i, len) in [0, 1, 39, 40, 41, 512, crate::MAX_KEY_LEN]
-            .into_iter()
-            .enumerate()
+        for (i, len) in [
+            0,
+            1,
+            INLINE_KEY_CAPACITY - 1,
+            INLINE_KEY_CAPACITY,
+            INLINE_KEY_CAPACITY + 1,
+            512,
+            crate::MAX_KEY_LEN,
+        ]
+        .into_iter()
+        .enumerate()
         {
             let key: Vec<u8> = (0..len).map(|b| b'a' + (b % 26) as u8).collect();
             let hash = hash_key(&key);
@@ -1464,7 +1472,7 @@ mod tests {
 
         let initial_gen = kachedb_core::registry::get_slot_generation(block_id).unwrap();
 
-        // 1. Not due yet (now_sec = 50 < 100) -> rejected
+        // 1. Not due yet (now_ms = 50 < 100) -> rejected
         assert!(
             t.remove_key_if_expired(h, key, block_id, 100, initial_gen, 50)
                 .is_none()
@@ -1479,7 +1487,7 @@ mod tests {
         );
         assert!(t.lookup_key_checked(h, key, 150).is_some());
 
-        // 3. PERSIST called (expire_at_secs = 0, stale event has expected_expire = 200) -> rejected
+        // 3. PERSIST called (expires_at_ms = 0, stale event has expected_expire = 200) -> rejected
         assert!(t.persist_key(h, key, 150));
         assert!(
             t.remove_key_if_expired(h, key, block_id, 200, initial_gen, 250)

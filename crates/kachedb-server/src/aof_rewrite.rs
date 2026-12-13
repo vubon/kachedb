@@ -21,7 +21,8 @@ use kachedb_vector::VectorIndexRegistry;
 use crate::aof::{AofError, AofOp};
 use crate::snapshot;
 
-pub const BASE_KIND: u8 = 2;
+pub const BASE_KIND_LEGACY: u8 = 2;
+pub const BASE_KIND_MS: u8 = 3;
 const BASE_HEADER_BYTES: usize = 37;
 pub(super) const DELTA_BYTES: usize = 64 * 1024 * 1024;
 const DELTA_RECORDS: usize = 65_536;
@@ -31,13 +32,18 @@ pub struct BaseHeader {
     pub checkpoint: Checkpoint,
     pub size: u64,
     pub checksum: u32,
+    pub snapshot_version: u8,
 }
 
 impl BaseHeader {
     fn encode(self) -> Vec<u8> {
         let mut metadata = [0; BASE_HEADER_BYTES];
         metadata[..16].copy_from_slice(&self.checkpoint.generation);
-        metadata[16] = BASE_KIND;
+        metadata[16] = if self.snapshot_version == 8 {
+            BASE_KIND_MS
+        } else {
+            BASE_KIND_LEGACY
+        };
         metadata[17..25].copy_from_slice(&self.checkpoint.sequence.to_le_bytes());
         metadata[25..33].copy_from_slice(&self.size.to_le_bytes());
         metadata[33..37].copy_from_slice(&self.checksum.to_le_bytes());
@@ -54,7 +60,13 @@ impl BaseHeader {
         if size < 8 {
             return Err(AofError::InvalidRecord("embedded base is too short"));
         }
+        let snapshot_version = match bytes[16] {
+            BASE_KIND_LEGACY => 7,
+            BASE_KIND_MS => 8,
+            _ => return Err(AofError::InvalidRecord("unknown embedded base version")),
+        };
         Ok(Self {
+            snapshot_version,
             checkpoint: Checkpoint {
                 generation: bytes[..16].try_into().unwrap(),
                 sequence: u64::from_le_bytes(bytes[17..25].try_into().unwrap()),
@@ -153,6 +165,7 @@ fn prepare(
     file.try_lock().map_err(io::Error::from)?;
 
     let placeholder = BaseHeader {
+        snapshot_version: 8,
         checkpoint,
         size: 0,
         checksum: 0,
@@ -169,6 +182,7 @@ fn prepare(
     file.rewind()?;
     file.write_all(
         &BaseHeader {
+            snapshot_version: 8,
             checkpoint,
             size,
             checksum,
@@ -401,10 +415,10 @@ mod tests {
         assert_eq!(replayed, inspected);
         let actual = unsafe {
             table.with_read_lock_entry(hash_key(b"key"), b"key", 100, |entry, value| {
-                (value.to_vec(), entry.expire_at_secs)
+                (value.to_vec(), entry.expires_at_ms)
             })
         };
-        assert_eq!(actual, Some((value.to_vec(), 500)));
+        assert_eq!(actual, Some((value.to_vec(), 500_000)));
     }
 
     #[test]

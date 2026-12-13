@@ -121,6 +121,10 @@ pub(crate) fn format_kvcache_info_section() -> String {
     }
 }
 
+pub(super) fn seconds_from_millis(now_ms: u64) -> u32 {
+    u32::try_from(now_ms / 1000).unwrap_or(u32::MAX)
+}
+
 /// Connection state machine managing the read buffer, parsing incoming commands,
 /// executing them directly against the per-core `SlabPool` and `ShardedSwissTable`,
 /// and staging responses in the write buffer.
@@ -136,8 +140,8 @@ pub struct Connection {
     pub write_buf: Vec<u8>,
     /// Write cursor offset in `write_buf`.
     pub write_pos: usize,
-    /// Coarse-grained cached epoch timestamp in seconds.
-    pub current_sec: u32,
+    /// Explicit command time for deterministic callers and tests.
+    time_override_ms: Option<u64>,
     /// Client-specific connection state.
     pub client_state: ClientState,
 }
@@ -145,11 +149,6 @@ pub struct Connection {
 impl Connection {
     /// Creates a new connection handler.
     pub fn new() -> Self {
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
-
         let server_password = get_requirepass().map(Arc::new);
 
         Self {
@@ -159,14 +158,14 @@ impl Connection {
             decoder: CommandFrameDecoder::new(),
             write_buf: Vec::with_capacity(WRITE_BUF_SIZE),
             write_pos: 0,
-            current_sec: now_sec,
+            time_override_ms: None,
             client_state: ClientState::with_password(server_password),
         }
     }
 
-    /// Sets the coarse-grained cached epoch timestamp.
+    /// Sets the command time override using a whole-second clock.
     pub fn set_current_sec(&mut self, now_sec: u32) {
-        self.current_sec = now_sec;
+        self.time_override_ms = Some(u64::from(now_sec) * 1000);
     }
 
     /// Reads one chunk into the bounded input buffer. A zero result means the
@@ -240,13 +239,16 @@ impl Connection {
             match frame {
                 Some((Ok(cmd), consumed)) => {
                     self.read_pos += consumed;
+                    let now_ms = self
+                        .time_override_ms
+                        .unwrap_or_else(kachedb_core::epoch_millis);
                     let keep_alive = journal::execute(
                         cmd,
                         &slice[..consumed],
                         &mut self.write_buf,
                         table,
                         pool,
-                        self.current_sec,
+                        now_ms,
                         vectors,
                         timing_wheel.as_deref_mut(),
                         &mut self.client_state,
@@ -343,6 +345,30 @@ impl Connection {
         now_sec: u32,
         vectors: &VectorIndexRegistry,
         timing_wheel: Option<&mut HashedTimingWheel>,
+        client_state: Option<&mut ClientState>,
+    ) -> Result<bool, NetError> {
+        Self::execute_command_at_ms(
+            cmd,
+            write_buf,
+            table,
+            pool,
+            u64::from(now_sec) * 1000,
+            vectors,
+            timing_wheel,
+            client_state,
+        )
+    }
+
+    /// Executes a command with an absolute millisecond clock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_command_at_ms(
+        cmd: Command<'_>,
+        write_buf: &mut Vec<u8>,
+        table: &ShardedSwissTable,
+        pool: &mut impl kachedb_core::pool::SlotAllocator,
+        now_ms: u64,
+        vectors: &VectorIndexRegistry,
+        timing_wheel: Option<&mut HashedTimingWheel>,
         mut client_state: Option<&mut ClientState>,
     ) -> Result<bool, NetError> {
         let pass_configured = client_state.as_ref().and_then(|cs| cs.requirepass.clone());
@@ -416,7 +442,7 @@ impl Connection {
             | Command::BgRewriteAof
             | Command::Quit
             | Command::Unknown { .. } => {
-                admin::handle_admin(cmd, write_buf, table, pool, vectors, now_sec, client_state)
+                admin::handle_admin(cmd, write_buf, table, pool, vectors, now_ms, client_state)
             }
 
             // String commands
@@ -432,7 +458,7 @@ impl Connection {
             | Command::DecrBy { .. }
             | Command::Append { .. }
             | Command::Strlen { .. } => {
-                strings::handle_strings(cmd, write_buf, table, pool, now_sec, timing_wheel)
+                strings::handle_strings(cmd, write_buf, table, pool, now_ms, timing_wheel)
             }
 
             // Expiry and TTL commands
@@ -443,7 +469,7 @@ impl Connection {
             | Command::Ttl { .. }
             | Command::PTtl { .. }
             | Command::Persist { .. } => {
-                expiry::handle_expiry(cmd, write_buf, table, pool, now_sec, timing_wheel)
+                expiry::handle_expiry(cmd, write_buf, table, pool, now_ms, timing_wheel)
             }
 
             // Redis Hash primitives
@@ -454,11 +480,11 @@ impl Connection {
             | Command::HLen { .. }
             | Command::HGetAll { .. }
             | Command::HScan { .. } => {
-                hashes::handle_hashes(cmd, write_buf, table, pool, now_sec, timing_wheel)
+                hashes::handle_hashes(cmd, write_buf, table, pool, now_ms, timing_wheel)
             }
 
             // Keyspace cursor scanning
-            Command::Scan { .. } => scan::handle_scan(cmd, write_buf, table, now_sec),
+            Command::Scan { .. } => scan::handle_scan(cmd, write_buf, table, now_ms),
 
             // Vector index and similarity search commands
             Command::VAdd { .. }
@@ -470,7 +496,7 @@ impl Connection {
             | Command::VIndexCreate { .. }
             | Command::VIndexDrop { .. }
             | Command::VIndexInfo { .. } => {
-                vectors::handle_vectors(cmd, write_buf, vectors, now_sec)
+                vectors::handle_vectors(cmd, write_buf, vectors, seconds_from_millis(now_ms))
             }
 
             // Re-authentication on already authed connection
@@ -504,6 +530,8 @@ impl Connection {
             | Command::KvPrefetch { .. }
             | Command::KvStatus { .. }
             | Command::KvAdminNvmeReopen
+            | Command::KvNamespaceInfo { .. }
+            | Command::KvNamespaceInvalidate { .. }
             | Command::KvReservedVerb { .. } => {
                 encode_error(write_buf, "ERR kv_tcp_forbidden");
                 Ok(true)

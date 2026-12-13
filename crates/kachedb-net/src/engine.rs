@@ -62,9 +62,9 @@ pub(crate) fn maintain_slabs(
                     event.key_hash,
                     key,
                     event.slab_block_id,
-                    event.expire_at_sec,
+                    event.expires_at_ms,
                     generation,
-                    now,
+                    u64::from(now) * 1000,
                 ) && let Err(error) = pool.deallocate(entry.slab_block_id)
                 {
                     log::error!("Failed to retire expired slab: {error}");
@@ -328,8 +328,7 @@ impl WorkerThread {
                     .tls_config
                     .as_ref()
                     .and_then(|cfg| TlsState::new(cfg.clone()).ok());
-                let mut conn = Connection::new();
-                conn.set_current_sec(last_tick_sec);
+                let conn = Connection::new();
                 connections.insert(token, (stream, conn, tls_state));
             }
 
@@ -348,6 +347,9 @@ impl WorkerThread {
             let now_sec = epoch_seconds();
             if now_sec != last_tick_sec {
                 last_tick_sec = now_sec;
+                if self.core_id == 0 {
+                    crate::connection::DEFAULT_VECTORS.reclaim_expired_flat(now_sec);
+                }
                 maintain_slabs(
                     &self.table,
                     &mut self.pool,
@@ -355,9 +357,6 @@ impl WorkerThread {
                     now_sec,
                     &mut expired_entries,
                 );
-                for (_, conn, _) in connections.values_mut() {
-                    conn.set_current_sec(now_sec);
-                }
             }
             self.process_events(&mut events, &mut connections, &mut poll)?;
         }
@@ -446,8 +445,7 @@ impl WorkerThread {
                                     .tls_config
                                     .as_ref()
                                     .and_then(|cfg| TlsState::new(cfg.clone()).ok());
-                                let mut conn = Connection::new();
-                                conn.set_current_sec(last_tick_sec);
+                                let conn = Connection::new();
                                 connections.insert(token, (stream, conn, tls_state));
                             }
                             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -466,6 +464,9 @@ impl WorkerThread {
             let now_sec = epoch_seconds();
             if now_sec != last_tick_sec {
                 last_tick_sec = now_sec;
+                if self.core_id == 0 {
+                    crate::connection::DEFAULT_VECTORS.reclaim_expired_flat(now_sec);
+                }
                 maintain_slabs(
                     &self.table,
                     &mut self.pool,
@@ -473,9 +474,6 @@ impl WorkerThread {
                     now_sec,
                     &mut expired_entries,
                 );
-                for (_, conn, _) in connections.values_mut() {
-                    conn.set_current_sec(now_sec);
-                }
             }
             self.process_events(&mut events, &mut connections, &mut poll)?;
         }
@@ -601,6 +599,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpStream as StdTcpStream;
     use std::thread;
+    use std::time::Instant;
 
     #[test]
     fn fatal_worker_error_returns_before_shutdown_barrier() {
@@ -777,11 +776,12 @@ mod tests {
         // Verify table has 1 active key
         assert_eq!(table.len(), 1);
 
-        // 2. Wait 1.3 seconds for TimingWheel event loop tick to actively reclaim
-        thread::sleep(Duration::from_millis(1300));
-
-        // 3. Verify key was removed by TimingWheel background tick without passive lookup
-        assert_eq!(table.len(), 0);
+        // Logical expiry is exact. Reclamation may wait until the next whole-second bucket.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !table.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(table.is_empty());
 
         // 4. GET temp_key -> returns null ($-1\r\n)
         client

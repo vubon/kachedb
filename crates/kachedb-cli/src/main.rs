@@ -1,6 +1,8 @@
 //! `kachedb-cli` — Interactive CLI client, live benchmarking, and diagnostic utility for KacheDB.
 
 mod bench;
+#[cfg(unix)]
+mod namespace;
 mod repl;
 mod snapshot;
 
@@ -24,6 +26,8 @@ pub enum Subcommand {
         port: u16,
         requests: usize,
     },
+    #[cfg(unix)]
+    KvNamespace(namespace::NamespaceCommand),
     SnapshotInfo {
         path: String,
     },
@@ -35,6 +39,11 @@ pub fn parse_args(args: &[String]) -> Result<Subcommand, String> {
             host: "127.0.0.1".to_string(),
             port: 6379,
         });
+    }
+
+    #[cfg(unix)]
+    if args[1] == "kv" && args.get(2).is_some_and(|arg| arg == "namespace") {
+        return namespace::NamespaceCommand::parse(&args[3..]).map(Subcommand::KvNamespace);
     }
 
     // Direct subcommand shortcut: `kachedb-cli snapshot-info <file>`
@@ -142,9 +151,12 @@ pub fn print_help() {
   USAGE:
       kachedb-cli [OPTIONS] [COMMAND [ARGS...]]
       kachedb-cli snapshot-info <FILE.kdb>
+      kachedb-cli kv namespace info --unix-socket PATH NAME
+      kachedb-cli kv namespace invalidate --unix-socket PATH NAME [--yes]
+          [--expected-boot-token TOKEN --expected-generation N] [--request-id ID]
 
   COMMANDS:
-      snapshot-info <FILE>   Inspect header, cipher suite, encryption status, and CRC32 of snapshot (v2, v3, v4, v5)
+      snapshot-info <FILE>   Inspect header, cipher suite, encryption status, and CRC32 of snapshot (v2–v8)
       <COMMAND> [ARGS...]    Execute a single command (e.g. ping, get key, set key val) and exit
 
   OPTIONS:
@@ -183,6 +195,13 @@ fn main() {
         }) => {
             let addr = format!("{}:{}", host, port);
             run_benchmark(&addr, requests);
+        }
+        #[cfg(unix)]
+        Ok(Subcommand::KvNamespace(command)) => {
+            if let Err(err) = command.run() {
+                eprintln!("{err}");
+                std::process::exit(err.exit_code());
+            }
         }
         Ok(Subcommand::SnapshotInfo { path }) => {
             inspect_snapshot(&path);

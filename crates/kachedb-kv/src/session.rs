@@ -1,6 +1,9 @@
 //! OS-authenticated worker session state and atomic pre-mutation `op_table` (`BR1.3`, `BR3.2`, `BR3.3`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use crate::namespace::NamespaceState;
 
 /// Sliding idempotency window width `W` (`C-03`, `BR3.2`).
 pub const OP_WINDOW_W: u64 = 128;
@@ -114,6 +117,7 @@ pub struct KvSession {
     pub peer_gid: u32,
     pub peer_pid: u32,
     pub namespace_scope: String,
+    pub(crate) namespace: Option<Arc<NamespaceState>>,
     pub liveness_state: LivenessState,
     pub max_seen_op_id: u64,
     pub retired_before_op_id: u64,
@@ -137,6 +141,7 @@ impl KvSession {
             peer_gid,
             peer_pid,
             namespace_scope,
+            namespace: None,
             liveness_state: LivenessState::Alive,
             max_seen_op_id: 0,
             retired_before_op_id: 0,

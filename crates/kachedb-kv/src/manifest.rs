@@ -13,6 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 
 use crate::metrics::KvMetrics;
+use crate::namespace::{NamespaceGeneration, NamespaceState};
 
 /// Number of lock-striped manifest shards (`infrastructure-specification.md`).
 pub const NUM_MANIFEST_SHARDS: usize = 64;
@@ -21,6 +22,7 @@ pub const NUM_MANIFEST_SHARDS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ManifestKey {
     pub namespace: String,
+    pub namespace_generation: u64,
     pub key_version: u8,
     pub key_digest: [u8; 32],
 }
@@ -176,6 +178,8 @@ pub struct BlockEntry {
     pub layer_group_id: u16,
     pub slab_class: KvSlabClass,
     pub payload_bytes: u32,
+    pub(crate) namespace: Arc<NamespaceState>,
+    pub(crate) namespace_generation: u64,
     /// Monotonic access timestamp updated on commit, promotion, and `KVLEASE` (§3.3).
     pub last_accessed_ns: AtomicU64,
     /// Second-chance Clock-LRU reference bit cleared on cursor scan and set on hit (§3.4).
@@ -187,6 +191,10 @@ pub struct BlockEntry {
 }
 
 impl BlockEntry {
+    pub(crate) fn namespace_retired(&self) -> bool {
+        self.namespace_generation != self.namespace.generation()
+    }
+
     #[inline]
     pub fn touch(&self, now_ns: u64) {
         self.last_accessed_ns.store(now_ns, Ordering::Relaxed);
@@ -220,6 +228,7 @@ impl Drop for ManifestMetadataCharge {
 pub struct BlockManifest {
     pub manifest_gen: u64,
     pub namespace: String,
+    pub(crate) namespace_generation: Arc<NamespaceGeneration>,
     pub key_version: u8,
     pub key_digest: [u8; 32],
     pub expected_groups: u16,
@@ -262,9 +271,9 @@ impl BlockManifest {
         let entries_bytes = usize::from(expected_groups)
             * (std::mem::size_of::<BlockEntry>() + std::mem::size_of::<Arc<BlockEntry>>() + 32);
         (std::mem::size_of::<Self>()
-            + 2 * std::mem::size_of::<ManifestKey>()
-            + 3 * namespace.len()
-            + 32 // generation index entry and tree overhead
+            + 3 * std::mem::size_of::<ManifestKey>()
+            + 4 * namespace.len()
+            + 64 // Both ordered index rows and tree overhead.
             + std::mem::size_of::<ManifestMetadataCharge>() + 2 * std::mem::size_of::<usize>()
             + key_bytes
             + entries_bytes) as u64
@@ -335,6 +344,14 @@ pub fn compute_v1_radix_scope_key(key: &LogicalBlockKey) -> [u8; 32] {
     h.update(&key.tp_world_size.to_le_bytes());
     h.update(&key.pp_rank.to_le_bytes());
     h.update(&key.pp_world_size.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+pub(crate) fn generation_radix_scope(base: [u8; 32], generation: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"KVRADIXGEN\0");
+    h.update(&base);
+    h.update(&generation.to_le_bytes());
     *h.finalize().as_bytes()
 }
 

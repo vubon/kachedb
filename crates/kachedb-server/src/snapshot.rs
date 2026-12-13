@@ -73,8 +73,11 @@ pub const KDB_SNAPSHOT_MAGIC_V6: [u8; 4] = *b"KDB\x06";
 /// Magic bytes for snapshots with journal checkpoints and HNSW indexes.
 pub const KDB_SNAPSHOT_MAGIC_V7: [u8; 4] = *b"KDB\x07";
 
+/// Magic bytes for snapshots with millisecond deadlines on KV entries.
+pub const KDB_SNAPSHOT_MAGIC_V8: [u8; 4] = *b"KDB\x08";
+
 /// Canonical active magic bytes for new snapshots.
-pub const KDB_SNAPSHOT_MAGIC: [u8; 4] = KDB_SNAPSHOT_MAGIC_V7;
+pub const KDB_SNAPSHOT_MAGIC: [u8; 4] = KDB_SNAPSHOT_MAGIC_V8;
 
 /// Flag indicating that snapshot payload is encrypted.
 pub const FLAG_ENCRYPTED: u32 = 0x01;
@@ -290,9 +293,10 @@ pub struct SnapshotView {
 pub fn capture_view(
     table: &ShardedSwissTable,
     vectors: &VectorIndexRegistry,
-    now: u32,
+    now_ms: u64,
 ) -> Result<SnapshotView, SnapshotError> {
-    let flat = vectors.snapshot_flat_slots(now);
+    let vector_now = u32::try_from(now_ms / 1000).unwrap_or(u32::MAX);
+    let flat = vectors.snapshot_flat_slots(vector_now);
     let graphs = vectors
         .hnsw_indexes()
         .into_iter()
@@ -304,7 +308,7 @@ pub fn capture_view(
     let mut keys = Vec::new();
     for shard in 0..table.shard_count() {
         // Workers keep published slots alive until unlinking under the shard write lock.
-        let entries = unsafe { table.snapshot_shard_with_payloads(shard, now) }?;
+        let entries = unsafe { table.snapshot_shard_with_payloads(shard, now_ms) }?;
         if entries.iter().any(|entry| !entry.has_key) {
             return Err(SnapshotError::MissingKeyBytes);
         }
@@ -318,12 +322,12 @@ pub fn save_snapshot(
     target_path: &Path,
     table: &ShardedSwissTable,
     vectors: &VectorIndexRegistry,
-    now_sec: u32,
+    now_ms: u64,
     encryption: Option<&SnapshotEncryptionConfig>,
 ) -> Result<SnapshotStats, SnapshotError> {
     let (view, checkpoint) = durability::with_commit_fence(|| {
         let dispatch = durability::dispatch();
-        let view = capture_view(table, vectors, if dispatch.is_some() { 0 } else { now_sec })?;
+        let view = capture_view(table, vectors, if dispatch.is_some() { 0 } else { now_ms })?;
         let checkpoint = dispatch.map(|writer| writer.checkpoint()).transpose()?;
         Ok::<_, SnapshotError>((view, checkpoint))
     })?;
@@ -436,7 +440,7 @@ pub fn save_snapshot(
     })
 }
 
-/// Writes the V7 snapshot payload without its external checkpoint or file wrapper.
+/// Writes the V8 snapshot payload without its external checkpoint or file wrapper.
 pub fn write_rewrite_base(
     output: &mut dyn Write,
     view: SnapshotView,
@@ -541,7 +545,7 @@ fn write_view(
         let val_len = item.val_bytes.len() as u32;
         writer.write_bytes(&val_len.to_le_bytes())?;
         writer.write_bytes(&item.val_bytes)?;
-        writer.write_bytes(&item.expire_at.to_le_bytes())?;
+        writer.write_bytes(&item.expires_at_ms.to_le_bytes())?;
     }
 
     Ok((num_indexes as usize, total_vectors, num_kv_entries as usize))
@@ -609,8 +613,11 @@ pub fn load_snapshot_for_recovery(
         || magic == KDB_SNAPSHOT_MAGIC_V5
         || magic == KDB_SNAPSHOT_MAGIC_V6
         || magic == KDB_SNAPSHOT_MAGIC_V7
+        || magic == KDB_SNAPSHOT_MAGIC_V8
     {
-        let version = if magic == KDB_SNAPSHOT_MAGIC_V7 {
+        let version = if magic == KDB_SNAPSHOT_MAGIC_V8 {
+            8u8
+        } else if magic == KDB_SNAPSHOT_MAGIC_V7 {
             7u8
         } else if magic == KDB_SNAPSHOT_MAGIC_V6 {
             6u8
@@ -876,11 +883,18 @@ fn hydrate_payload(
 pub fn hydrate_rewrite_base(
     input: &mut dyn Read,
     size: u64,
+    version: u8,
     table: &ShardedSwissTable,
     pool: &mut impl SlotAllocator,
     vectors: &VectorIndexRegistry,
 ) -> Result<(), SnapshotError> {
-    hydrate_view(PayloadReader::new(input, size), 7, table, pool, vectors)?;
+    hydrate_view(
+        PayloadReader::new(input, size),
+        version,
+        table,
+        pool,
+        vectors,
+    )?;
     Ok(())
 }
 
@@ -982,9 +996,19 @@ fn hydrate_view(
                 ));
             }
             let value = reader.bytes(len)?;
-            let deadline = reader.u32()?;
+            let deadline_ms = if version >= 8 {
+                u64::from_le_bytes(reader.array()?)
+            } else {
+                u64::from(reader.u32()?) * 1000
+            };
             crate::aof_recovery::restore_value(
-                table, pool, key_hash, &key, value_type, &value, deadline,
+                table,
+                pool,
+                key_hash,
+                &key,
+                value_type,
+                &value,
+                deadline_ms,
             )?;
         }
         count
@@ -1059,12 +1083,8 @@ impl SnapshotWorker {
                     // Reset trigger flag
                     worker_trigger.store(false, Ordering::Relaxed);
 
-                    let now_sec = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as u32;
-
-                    match save_snapshot(&target_path, &table, vectors, now_sec, encryption.as_ref()) {
+                    let now_ms = kachedb_core::epoch_millis();
+                    match save_snapshot(&target_path, &table, vectors, now_ms, encryption.as_ref()) {
                         Ok(stats) => {
                             worker_last_save.store(stats.timestamp_sec, Ordering::Relaxed);
                             log::info!(
@@ -1128,6 +1148,44 @@ mod tests {
     use kachedb_hash::{HashSlotFrame, VALUE_TYPE_HASH, VALUE_TYPE_STRING};
 
     #[test]
+    fn snapshot_preserves_precise_deadlines_and_loads_legacy_seconds() {
+        let path =
+            std::env::temp_dir().join(format!("kdb-ttl-snapshot-{}.kdb", std::process::id()));
+        let table = ShardedSwissTable::new();
+        let vectors = VectorIndexRegistry::new();
+        let mut pool = SlabPool::new(0, 4 * 1024 * 1024).unwrap();
+        let hash = kachedb_hash::hash_key(b"deadline");
+        crate::aof_recovery::restore_value(
+            &table,
+            &mut pool,
+            hash,
+            b"deadline",
+            VALUE_TYPE_STRING,
+            b"value",
+            101_750,
+        )
+        .unwrap();
+        save_snapshot(&path, &table, &vectors, 100_000, None).unwrap();
+
+        let restored = ShardedSwissTable::new();
+        load_snapshot(&path, &restored, &mut pool, &vectors, None).unwrap();
+        assert_eq!(restored.get_key_ttl(hash, b"deadline", 101_749), 1);
+        assert_eq!(restored.get_key_ttl(hash, b"deadline", 101_750), -2);
+
+        // A V7 payload has the same layout except for the key deadline width and unit.
+        let mut legacy = std::fs::read(&path).unwrap();
+        legacy[..4].copy_from_slice(&KDB_SNAPSHOT_MAGIC_V7);
+        legacy.truncate(legacy.len() - 12);
+        legacy.extend_from_slice(&102_u32.to_le_bytes());
+        legacy.extend_from_slice(&crc32fast::hash(&legacy).to_le_bytes());
+        std::fs::write(&path, legacy).unwrap();
+        let restored_legacy = ShardedSwissTable::new();
+        load_snapshot(&path, &restored_legacy, &mut pool, &vectors, None).unwrap();
+        assert_eq!(restored_legacy.get_key_ttl(hash, b"deadline", 101_999), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn test_snapshot_roundtrip_vectors_and_kv_unencrypted() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
@@ -1175,9 +1233,9 @@ mod tests {
         assert!(save_stats.bytes_written > 0);
         assert!(path.exists());
 
-        // Verify on-disk file: magic is KDB\x06 and flags have FLAG_ENCRYPTED == 0 (plaintext)
+        // Verify the active on-disk version and plaintext flag.
         let raw_bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&raw_bytes[0..4], &KDB_SNAPSHOT_MAGIC_V7);
+        assert_eq!(&raw_bytes[0..4], &KDB_SNAPSHOT_MAGIC_V8);
         let flags =
             u32::from_le_bytes([raw_bytes[12], raw_bytes[13], raw_bytes[14], raw_bytes[15]]);
         assert_eq!(flags & FLAG_ENCRYPTED, 0);
@@ -1297,7 +1355,7 @@ mod tests {
 
         // Verify that raw file on disk is encrypted (magic is KDB\x06, flags indicate encrypted)
         let raw_bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&raw_bytes[0..4], &KDB_SNAPSHOT_MAGIC_V7);
+        assert_eq!(&raw_bytes[0..4], &KDB_SNAPSHOT_MAGIC_V8);
         let flags =
             u32::from_le_bytes([raw_bytes[12], raw_bytes[13], raw_bytes[14], raw_bytes[15]]);
         assert_ne!(flags & FLAG_ENCRYPTED, 0);

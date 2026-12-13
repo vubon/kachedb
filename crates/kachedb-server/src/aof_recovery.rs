@@ -14,12 +14,13 @@ use kachedb_net::Connection;
 use kachedb_net::aof_encode::{
     AOF_HEADER_OVERHEAD, AOF_MAGIC, CHECKED_FRAME_MAGIC, CHECKED_HEADER_SIZE, MAX_AOF_RECORD_SIZE,
 };
+use kachedb_net::connection::vectors::replay_vector_write;
 use kachedb_net::connection::{replay_mset, replayable_command};
 use kachedb_proto_resp::{Command, parse_command_frame_for_replay};
 use kachedb_vector::VectorIndexRegistry;
 
 use crate::aof::{AofError, AofFrame, AofOp, decode_frame};
-use crate::aof_rewrite::{BASE_KIND, BaseHeader};
+use crate::aof_rewrite::{BASE_KIND_LEGACY, BASE_KIND_MS, BaseHeader};
 use crate::snapshot;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -65,8 +66,15 @@ fn replay_with_hash_from(
         let (sequence, frame) = match item {
             ScanItem::Base(header, input) => {
                 if after_sequence <= header.checkpoint.sequence {
-                    snapshot::hydrate_rewrite_base(input, header.size, table, pool, vectors)
-                        .map_err(|error| AofError::InvalidBase(error.to_string()))?;
+                    snapshot::hydrate_rewrite_base(
+                        input,
+                        header.size,
+                        header.snapshot_version,
+                        table,
+                        pool,
+                        vectors,
+                    )
+                    .map_err(|error| AofError::InvalidBase(error.to_string()))?;
                     table.schedule_restored_expirations(&mut wheel);
                 }
                 return Ok(());
@@ -85,9 +93,9 @@ fn replay_with_hash_from(
                     event.key_hash,
                     key,
                     event.slab_block_id,
-                    event.expire_at_sec,
+                    event.expires_at_ms,
                     generation,
-                    now,
+                    u64::from(now) * 1000,
                 )
             {
                 pool.deallocate(entry.slab_block_id)?;
@@ -96,13 +104,13 @@ fn replay_with_hash_from(
         apply_frame(frame, table, pool, vectors, &key_hash, now)?;
         if matches!(
             frame.op,
-            AofOp::Put | AofOp::Expire | AofOp::HSet | AofOp::HDel
+            AofOp::Put | AofOp::PutMs | AofOp::Expire | AofOp::HSet | AofOp::HDel
         ) {
             let hash = key_hash(frame.key);
             if let Some(entry) = table.lookup_key_checked(hash, frame.key, 0)
-                && entry.expire_at_secs != 0
+                && entry.expires_at_ms != 0
             {
-                wheel.schedule_key(hash, frame.key, entry.slab_block_id, entry.expire_at_secs);
+                wheel.schedule_key(hash, frame.key, entry.slab_block_id, entry.expires_at_ms);
                 scheduled += 1;
                 // Repeated TTL changes must not retain an event per historical record.
                 if scheduled > 4096 + table.len() {
@@ -224,7 +232,7 @@ fn scan(
                         )));
                     }
                     match frame.value.get(16).copied() {
-                        Some(BASE_KIND) if state.valid_end == 0 => {
+                        Some(BASE_KIND_LEGACY | BASE_KIND_MS) if state.valid_end == 0 => {
                             let header = BaseHeader::decode(frame.value)
                                 .map_err(|error| AofError::InvalidBase(error.to_string()))?;
                             scan_base(&mut reader, header, &mut apply)?;
@@ -248,7 +256,10 @@ fn scan(
                 } else {
                     if checked != state.generation.is_some()
                         || (!checked
-                            && matches!(frame.op, AofOp::Put | AofOp::MSet | AofOp::Command))
+                            && matches!(
+                                frame.op,
+                                AofOp::Put | AofOp::PutMs | AofOp::MSet | AofOp::Command
+                            ))
                     {
                         return Err(at_offset(AofError::InvalidRecord(
                             "record does not match log generation",
@@ -458,7 +469,7 @@ pub(crate) fn restore_value(
     key: &[u8],
     value_type: u8,
     value: &[u8],
-    deadline: u32,
+    deadline_ms: u64,
 ) -> Result<(), AofError> {
     let (class, size) = match value_type {
         VALUE_TYPE_STRING => (
@@ -497,7 +508,7 @@ pub(crate) fn restore_value(
             unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), ptr, size) };
         }
         table
-            .insert_typed_with_key(hash, key, block, size as u32, deadline, value_type)
+            .insert_typed_with_key(hash, key, block, size as u32, deadline_ms, value_type)
             .map_err(|_| AofError::InvalidRecord("cannot install persisted key"))
     })();
     match result {
@@ -532,6 +543,10 @@ fn run_command(
         None,
     )
     .map_err(|error| AofError::Apply(error.to_string()))?;
+    check_command_response(response)
+}
+
+fn check_command_response(response: Vec<u8>) -> Result<Vec<u8>, AofError> {
     if response.starts_with(b"-") {
         return Err(AofError::Apply(
             String::from_utf8_lossy(&response).trim().to_owned(),
@@ -558,10 +573,14 @@ fn apply_frame(
             frame.value,
             0,
         )?,
-        AofOp::Put => {
+        AofOp::Put | AofOp::PutMs => {
             let mut value = frame.value;
             let value_type = take(&mut value, 1)?[0];
-            let deadline = read_u32(&mut value)?;
+            let deadline_ms = if frame.op == AofOp::PutMs {
+                u64::from_le_bytes(take(&mut value, 8)?.try_into().unwrap())
+            } else {
+                u64::from(read_u32(&mut value)?) * 1000
+            };
             restore_value(
                 table,
                 pool,
@@ -569,7 +588,7 @@ fn apply_frame(
                 frame.key,
                 value_type,
                 value,
-                deadline,
+                deadline_ms,
             )?;
         }
         AofOp::Del => {
@@ -585,7 +604,12 @@ fn apply_frame(
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
                 .ok_or(AofError::InvalidRecord("invalid legacy expiry deadline"))?;
-            table.update_key_ttl(key_hash(frame.key), frame.key, deadline, now);
+            table.update_key_ttl(
+                key_hash(frame.key),
+                frame.key,
+                u64::from(deadline) * 1000,
+                u64::from(now) * 1000,
+            );
         }
         AofOp::MSet => {
             if !frame.key.is_empty() {
@@ -616,27 +640,44 @@ fn apply_frame(
             if consumed != wire.len() || !replayable_command(&command) {
                 return Err(AofError::InvalidRecord("unexpected recorded command"));
             }
-            let verify = !matches!(command, Command::Del { .. });
-            // Vector adds use zero as their clock origin when given absolute deadlines.
-            let command_time = match &mut command {
-                Command::VAdd { ttl_sec, .. } => {
+            // These deletions describe the same final state whether expiration
+            // has already reclaimed the item or replay still has its slot.
+            let verify = !matches!(command, Command::Del { .. } | Command::VDel { .. });
+            let vector_write = match &mut command {
+                Command::VAdd {
+                    index,
+                    ttl_sec,
+                    tag_mask,
+                    ..
+                } => {
                     *ttl_sec = Some(read_u32(&mut expirations)?);
-                    0
+                    if vectors.get_hnsw(index).is_some() {
+                        // Older servers accepted TAGS on HNSW writes without retaining them.
+                        *tag_mask = 0;
+                    }
+                    true
                 }
                 Command::VAddBatch { items, .. } => {
                     for item in items {
                         item.ttl_sec = Some(read_u32(&mut expirations)?);
                     }
-                    0
+                    true
                 }
-                _ => now,
+                _ => false,
             };
             if !expirations.is_empty() {
                 return Err(AofError::InvalidRecord(
                     "unexpected vector expiration deadlines",
                 ));
             }
-            let response = run_command(command, table, pool, vectors, command_time)?;
+            let response = if vector_write {
+                let mut response = Vec::new();
+                replay_vector_write(command, &mut response, vectors, now)
+                    .map_err(|error| AofError::Apply(error.to_string()))?;
+                check_command_response(response)?
+            } else {
+                run_command(command, table, pool, vectors, now)?
+            };
             if verify && crc32fast::hash(&response) != expected_reply {
                 return Err(AofError::Apply(
                     "replayed command returned a different result".into(),
@@ -843,6 +884,127 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_millisecond_and_legacy_key_deadlines() {
+        use kachedb_net::aof_encode::encode_checked_frame;
+
+        let path = test_path("aof-millisecond-deadlines");
+        let mut generation = vec![3; 16];
+        generation.push(0);
+        let mut legacy = vec![VALUE_TYPE_STRING];
+        legacy.extend_from_slice(&102_u32.to_le_bytes());
+        legacy.extend_from_slice(b"old");
+        let mut precise = vec![VALUE_TYPE_STRING];
+        precise.extend_from_slice(&101_750_u64.to_le_bytes());
+        precise.extend_from_slice(b"new");
+        std::fs::write(
+            &path,
+            [
+                encode_checked_frame(AofOp::Generation, &[], &generation, 0),
+                encode_checked_frame(AofOp::Put, b"legacy", &legacy, 100),
+                encode_checked_frame(AofOp::PutMs, b"precise", &precise, 100),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let table = ShardedSwissTable::new();
+        let mut pool = SlabPool::new(0, 4 * 1024 * 1024).unwrap();
+        replay(&path, &table, &mut pool, &VectorIndexRegistry::new()).unwrap();
+        assert_eq!(
+            table.get_key_ttl(hash_key(b"legacy"), b"legacy", 101_750),
+            250
+        );
+        assert_eq!(
+            table.get_key_ttl(hash_key(b"precise"), b"precise", 101_749),
+            1
+        );
+        assert_eq!(
+            table.get_key_ttl(hash_key(b"precise"), b"precise", 101_750),
+            -2
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replay_vector_writes_reuse_expired_slots_and_preserve_deadlines() {
+        use kachedb_net::aof_encode::encode_checked_frame;
+        use kachedb_proto_resp::{encode_array_header, encode_bulk_string};
+
+        let path = test_path("aof-vector-reuse");
+        let vector = 1.0_f32.to_ne_bytes();
+        let record = |time, args: &[&[u8]], deadlines: &[u32]| {
+            let reply = format!(":{}\r\n", deadlines.len());
+            let mut payload = crc32fast::hash(reply.as_bytes()).to_le_bytes().to_vec();
+            payload.extend_from_slice(&(deadlines.len() as u32).to_le_bytes());
+            for deadline in deadlines {
+                payload.extend_from_slice(&deadline.to_le_bytes());
+            }
+            encode_array_header(&mut payload, args.len());
+            for arg in args {
+                encode_bulk_string(&mut payload, arg);
+            }
+            encode_checked_frame(AofOp::Command, &[], &payload, time)
+        };
+        let mut generation = vec![3; 16];
+        generation.push(0);
+        std::fs::write(
+            &path,
+            [
+                encode_checked_frame(AofOp::Generation, &[], &generation, 0),
+                record(100, &[b"VADD", b"docs", b"first", b"1", &vector], &[101]),
+                record(
+                    101,
+                    &[
+                        b"VADD_BATCH",
+                        b"docs",
+                        b"persistent",
+                        &vector,
+                        b"",
+                        b"second",
+                        &vector,
+                        b"",
+                    ],
+                    &[0, 102],
+                ),
+                record(
+                    102,
+                    &[
+                        b"VADD_BATCH",
+                        b"docs",
+                        b"immediate",
+                        &vector,
+                        b"",
+                        b"third",
+                        &vector,
+                        b"",
+                    ],
+                    &[102, 104],
+                ),
+                record(104, &[b"VADD", b"docs", b"fourth", b"1", &vector], &[105]),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let table = ShardedSwissTable::new();
+        let mut pool = SlabPool::new(0, 4 * 1024 * 1024).unwrap();
+        let vectors = VectorIndexRegistry::new();
+        assert_eq!(replay(&path, &table, &mut pool, &vectors).unwrap(), 4);
+        let index = vectors.get(b"docs").unwrap();
+        assert_eq!(index.stats(104).total_vectors, 2);
+        assert_eq!(index.stats(104).active_vectors, 2);
+        assert_eq!(index.stats(105).active_vectors, 1);
+        let (_, items) = index.snapshot_entries(0);
+        assert_eq!(
+            (&items[0].key[..], items[0].expire_at_secs),
+            (&b"persistent"[..], 0)
+        );
+        assert_eq!(
+            (&items[1].key[..], items[1].expire_at_secs),
+            (&b"fourth"[..], 105)
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn restoring_a_deadline_does_not_need_a_second_full_size_slot() {
         let table = ShardedSwissTable::new();
         let mut pool = SlabPool::new(0, 4 * 1024 * 1024).unwrap();
@@ -930,10 +1092,10 @@ mod tests {
         );
         assert_eq!(table.len(), 2);
         assert!(table.lookup_key_checked(collision, &first, 0).is_none());
-        assert_eq!(table.get_key_ttl(collision, &second, 105), 95);
-        assert_eq!(table.get_key_ttl(collision, b"", 105), -1);
+        assert_eq!(table.get_key_ttl(collision, &second, 105_000), 95_000);
+        assert_eq!(table.get_key_ttl(collision, b"", 105_000), -1);
         for (key, value) in [(second.as_slice(), b"second".as_slice()), (b"", b"empty")] {
-            let entry = table.lookup_key_checked(collision, key, 105).unwrap();
+            let entry = table.lookup_key_checked(collision, key, 105_000).unwrap();
             let ptr = unsafe { resolve_slot_ptr(entry.slab_block_id) }.unwrap();
             let restored = unsafe { std::slice::from_raw_parts(ptr, entry.value_len as usize) };
             assert_eq!(restored, value);

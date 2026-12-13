@@ -26,9 +26,10 @@ use crate::lease::{LeaseKind, LeaseTable, QuarantineState, SlotLease};
 use crate::manifest::{
     BlockEntry, BlockEntryState, BlockLocation, BlockManifest, ManifestKey, ManifestMetadataCharge,
     ManifestShard, NUM_MANIFEST_SHARDS, ParsedManifestMeta, RamSlotHandle,
-    compute_v1_radix_scope_key,
+    compute_v1_radix_scope_key, generation_radix_scope,
 };
 use crate::metrics::{KvCacheMetricsSnapshot, KvMetrics, PaddedAtomicU64};
+use crate::namespace::{NamespaceState, Namespaces};
 use crate::session::{
     AllocSlotReply, HandoffLeaseReply, KvSession, LeaseBatchReply, LeasedBlockReply, LivenessState,
     OP_WINDOW_W, OpReceipt, OpState, RecoverReply, SessionOpRecord,
@@ -56,6 +57,7 @@ pub struct PeerCreds {
 pub struct KvOrchestratorConfig {
     pub metadata_max_bytes: u64,
     pub max_sessions: usize,
+    pub max_namespaces: usize,
     pub max_active_leases: usize,
     pub lease_ttl_ms: u64,
     pub high_watermark: u8,
@@ -67,6 +69,7 @@ impl Default for KvOrchestratorConfig {
         Self {
             metadata_max_bytes: 256 * 1024 * 1024,
             max_sessions: 256,
+            max_namespaces: 1024,
             max_active_leases: 65_536,
             lease_ttl_ms: 30_000,
             high_watermark: 80,
@@ -127,6 +130,16 @@ pub enum KvError {
     MetadataExhausted,
     #[error("kv_session_limit_exceeded")]
     SessionLimitExceeded,
+    #[error("kv_namespace_limit_exceeded")]
+    NamespaceLimitExceeded,
+    #[error("kv_namespace_not_found")]
+    NamespaceNotFound,
+    #[error("kv_namespace_conflict")]
+    NamespaceConflict,
+    #[error("kv_namespace_changed")]
+    NamespaceChanged,
+    #[error("kv_namespace_generation_exhausted")]
+    NamespaceGenerationExhausted,
     #[error("kv_lease_limit_exceeded")]
     LeaseLimitExceeded,
     #[error("kv_handoff_rejected")]
@@ -164,6 +177,11 @@ impl KvError {
             Self::RamExhausted => "kv_ram_exhausted",
             Self::MetadataExhausted => "kv_metadata_exhausted",
             Self::SessionLimitExceeded => "kv_session_limit_exceeded",
+            Self::NamespaceLimitExceeded => "kv_namespace_limit_exceeded",
+            Self::NamespaceNotFound => "kv_namespace_not_found",
+            Self::NamespaceConflict => "kv_namespace_conflict",
+            Self::NamespaceChanged => "kv_namespace_changed",
+            Self::NamespaceGenerationExhausted => "kv_namespace_generation_exhausted",
             Self::LeaseLimitExceeded => "kv_lease_limit_exceeded",
             Self::HandoffRejected => "kv_handoff_rejected",
             Self::BatchLimitExceeded => "kv_batch_limit_exceeded",
@@ -210,6 +228,7 @@ pub struct KvCoordinatorInner {
     pub(crate) arena_mgr: Option<Arc<KvShmArenaManager>>,
     pub(crate) nvme_store: Option<Arc<NvmeStore>>,
     pub(crate) cfg: KvOrchestratorConfig,
+    pub(crate) namespaces: Namespaces,
     pub(crate) shards: Vec<ManifestShard>,
     metadata_gc_cursor: Mutex<(usize, u64)>,
     pub(crate) radix_index: KvRadixIndex<Arc<BlockManifest>>,
@@ -282,6 +301,7 @@ impl KvCacheOrchestrator {
             shards.push(ManifestShard::default());
         }
         let inner = Arc::new(KvCoordinatorInner {
+            namespaces: Namespaces::new(arena_mgr.boot_epoch_id()),
             arena_mgr: Some(arena_mgr),
             nvme_store,
             cfg,
@@ -336,6 +356,7 @@ impl KvCacheOrchestrator {
             shards.push(ManifestShard::default());
         }
         let inner = Arc::new(KvCoordinatorInner {
+            namespaces: Namespaces::default(),
             arena_mgr: None,
             nvme_store: None,
             cfg,
@@ -479,19 +500,27 @@ impl KvCoordinatorInner {
         }
     }
 
-    /// Wait-free prefix lookup over the full-key `(engine_scheme, tokens)` RCU radix index,
-    /// stopping immediately at the first missing, `Empty`, or non-RAM block (§3.2).
+    /// Advisory prefix lookup over the active namespace's radix scope.
+    /// Stops at the first missing, empty or non-RAM block (§3.2).
     pub fn radix_lookup_ready_prefix(
         &self,
+        namespace: &str,
         scope_key: [u8; 32],
         engine_scheme: u8,
         tokens: &[u32],
         block_size: usize,
     ) -> KvRadixPrefixMatch<Arc<BlockManifest>> {
-        self.radix_index
-            .lookup_ready_prefix(scope_key, engine_scheme, tokens, block_size, |m| {
-                m.is_all_ram_live()
-            })
+        let generation = self
+            .namespaces
+            .get(namespace)
+            .map_or(0, |ns| ns.generation());
+        self.radix_index.lookup_ready_prefix(
+            generation_radix_scope(scope_key, generation),
+            engine_scheme,
+            tokens,
+            block_size,
+            |m| m.is_all_ram_live(),
+        )
     }
 
     /// Returns a lock-free metrics snapshot (`NFR5.1.1`, §3.8).
@@ -592,7 +621,9 @@ impl KvCoordinatorInner {
 
     /// Formats the `# KVCache` observability section for `KVSTATS` and `INFO kvcache` (`C-08`, §3.8).
     pub fn info_kvcache_section(&self) -> String {
-        self.metrics_snapshot().format_info_section()
+        let mut info = self.metrics_snapshot().format_info_section();
+        self.append_namespace_metrics(&mut info);
+        info
     }
 
     pub(crate) fn require_arena_mgr(&self) -> Result<&Arc<KvShmArenaManager>, KvError> {
@@ -639,13 +670,15 @@ impl KvCoordinatorInner {
             if sessions.len() >= self.cfg.max_sessions {
                 return Err(KvError::SessionLimitExceeded);
             }
-            let sess = KvSession::new(
+            let state = self.register_namespace(namespace)?;
+            let mut sess = KvSession::new(
                 session_id.to_string(),
                 peer.uid,
                 peer.gid,
                 peer.pid,
                 namespace.to_string(),
             );
+            sess.namespace = Some(state);
             sessions.insert(session_id.to_string(), Arc::new(Mutex::new(sess)));
             self.metrics.active_sessions.fetch_add(1);
         }
@@ -667,6 +700,30 @@ impl KvCoordinatorInner {
         session_id: &str,
         expected_ns: Option<&str>,
     ) -> Result<Arc<Mutex<KvSession>>, KvError> {
+        self.resolve_session_with(peer, session_id, expected_ns, |_| ())
+            .map(|(session, ())| session)
+    }
+
+    pub(crate) fn resolve_namespace_session(
+        &self,
+        peer: PeerCreds,
+        session_id: &str,
+        namespace: &str,
+    ) -> Result<(Arc<Mutex<KvSession>>, Arc<NamespaceState>), KvError> {
+        let (session, namespace) =
+            self.resolve_session_with(peer, session_id, Some(namespace), |sess| {
+                sess.namespace.clone()
+            })?;
+        Ok((session, namespace.ok_or(KvError::AuthRequired)?))
+    }
+
+    fn resolve_session_with<T>(
+        &self,
+        peer: PeerCreds,
+        session_id: &str,
+        expected_ns: Option<&str>,
+        read: impl FnOnce(&KvSession) -> T,
+    ) -> Result<(Arc<Mutex<KvSession>>, T), KvError> {
         let sess_arc = {
             let sessions = self.sessions.lock();
             sessions
@@ -686,8 +743,9 @@ impl KvCoordinatorInner {
         {
             return Err(KvError::InvalidKey);
         }
+        let value = read(&sess);
         drop(sess);
-        Ok(sess_arc)
+        Ok((sess_arc, value))
     }
 
     /// Returns true after retiring an idle session. Busy sessions remain recoverable.
@@ -912,7 +970,7 @@ impl KvCoordinatorInner {
         count: usize,
     ) -> Result<Vec<AllocSlotReply>, KvError> {
         let mgr = self.require_arena_mgr()?;
-        let sess_arc = self.resolve_session(peer, session_id, Some(namespace))?;
+        let (sess_arc, ns) = self.resolve_namespace_session(peer, session_id, namespace)?;
         if count == 0 || count > MAX_KV_BATCH_ITEMS {
             return Err(KvError::BatchLimitExceeded);
         }
@@ -934,7 +992,11 @@ impl KvCoordinatorInner {
 
         // In RAM-only or degraded NVMe mode, synchronously evict cold unheld `Ram` blocks
         // via the cursor-advancing Clock-LRU scan when `free_slots < count` (§3.5).
-        let avail_before = arena.allocator.lock().kvalloc_available_slots() as usize;
+        let mut avail_before = arena.allocator.lock().kvalloc_available_slots() as usize;
+        if avail_before < count {
+            self.run_namespace_retirement_tick();
+            avail_before = arena.allocator.lock().kvalloc_available_slots() as usize;
+        }
         if avail_before < count && !self.is_nvme_active() {
             self.evict_ram_for_kvalloc(slab_class, count - avail_before);
         }
@@ -944,6 +1006,7 @@ impl KvCoordinatorInner {
         let expires_at = now.saturating_add(self.cfg.lease_ttl_ms);
         let mut spill_free_target = None;
         let allocated_result: Result<Vec<SlotLease>, KvError> = (|| {
+            let active = ns.active.read();
             let mut lt = self.lease_table.lock();
             if lt.len().saturating_add(count) > self.cfg.max_active_leases {
                 return Err(KvError::LeaseLimitExceeded);
@@ -972,6 +1035,7 @@ impl KvCoordinatorInner {
                     origin_client_op_id: client_op_id,
                     handed_off: false,
                     namespace: namespace.to_string(),
+                    namespace_generation: active.id,
                     slot_ref: RamSlotRef {
                         boot_epoch_id: mgr.boot_epoch_id(),
                         arena_id: arena.arena_id,
@@ -1067,7 +1131,7 @@ impl KvCoordinatorInner {
         groups: &[CommitGroupSpec],
     ) -> Result<u64, KvError> {
         let mgr = self.require_arena_mgr()?;
-        let sess_arc = self.resolve_session(peer, session_id, Some(namespace))?;
+        let (sess_arc, ns) = self.resolve_namespace_session(peer, session_id, namespace)?;
         if groups.is_empty() || groups.len() > MAX_KV_BATCH_ITEMS {
             return Err(KvError::BatchLimitExceeded);
         }
@@ -1091,6 +1155,7 @@ impl KvCoordinatorInner {
         let commit_res = self.execute_kv_commit(
             mgr,
             &sess_arc,
+            &ns,
             session_id,
             client_op_id,
             namespace,
@@ -1104,6 +1169,9 @@ impl KvCoordinatorInner {
         let manifest_gen = match commit_res {
             Ok(mgen) => mgen,
             Err(err) => {
+                if err == KvError::NamespaceChanged {
+                    self.metrics.namespace_stale_commits.fetch_add(1);
+                }
                 // On ANY failure, worker retains write leases so it can issue KVABORT (`C-03`).
                 self.clear_inflight_on_error(&sess_arc, client_op_id);
                 return Err(err);
@@ -1124,6 +1192,7 @@ impl KvCoordinatorInner {
         &self,
         mgr: &Arc<KvShmArenaManager>,
         session: &Mutex<KvSession>,
+        ns: &Arc<NamespaceState>,
         session_id: &str,
         client_op_id: u64,
         namespace: &str,
@@ -1135,6 +1204,20 @@ impl KvCoordinatorInner {
     ) -> Result<u64, KvError> {
         if expected_groups == 0 || groups.len() != usize::from(expected_groups) {
             return Err(KvError::LayerCoverageInvalid);
+        }
+        let generation = ns.generation();
+        {
+            let leases = self.lease_table.lock();
+            if groups.iter().any(|g| {
+                leases.leases.get(&g.write_lease_id).is_some_and(|lease| {
+                    lease.lease_kind == LeaseKind::Write
+                        && lease.holder_session_id == session_id
+                        && lease.namespace == namespace
+                        && lease.namespace_generation != generation
+                })
+            }) {
+                return Err(KvError::NamespaceChanged);
+            }
         }
 
         // 1. Validate canonical `manifest_meta_bytes` digest and namespace scope (`BR2.1`/`BR2.2`).
@@ -1160,8 +1243,13 @@ impl KvCoordinatorInner {
                 }
                 // Verify parent chain when `position_start > 0` (`BR2.1`).
                 if key.position_start > 0 {
+                    let active = ns.active.read();
+                    if active.id != generation {
+                        return Err(KvError::NamespaceChanged);
+                    }
                     let parent_key = ManifestKey {
                         namespace: namespace.to_string(),
+                        namespace_generation: generation,
                         key_version: 1,
                         key_digest: key.parent_logical_digest,
                     };
@@ -1349,15 +1437,23 @@ impl KvCoordinatorInner {
         self.advance_clock_ms_for_test(self.commit_validation_delay_ms.load(Ordering::Relaxed));
 
         // 4. Reserve the manifest and the topology it will add, serialized with
-        // radix publication and pruning. Run at most one sweep outside those locks.
+        // radix publication and pruning. Retry after bounded namespace retirement,
+        // then after ordinary GC, without holding the namespace or radix lock.
         let needed_meta =
             BlockManifest::compute_metadata_bytes(namespace, &parsed_meta, expected_groups);
         let radix_scope = match &parsed_meta {
-            ParsedManifestMeta::V1(key) => Some(compute_v1_radix_scope_key(key)),
+            ParsedManifestMeta::V1(key) => Some(generation_radix_scope(
+                compute_v1_radix_scope_key(key),
+                generation,
+            )),
             ParsedManifestMeta::V2(_) => None,
         };
-        let mut swept_metadata = false;
-        let (radix_guard, parent_radix_node, radix_bytes) = loop {
+        let mut admission_retries = 0;
+        let (active, radix_guard, parent_radix_node, radix_bytes) = loop {
+            let active = ns.active.read();
+            if active.id != generation {
+                return Err(KvError::NamespaceChanged);
+            }
             let radix_guard = radix_scope.map(|_| self.radix_index.lock_writer());
             let parent_radix_node = if let Some(parent_key) = &parent_manifest_key {
                 let parent_map = self.shards[parent_key.shard_index()].map.read();
@@ -1387,20 +1483,29 @@ impl KvCoordinatorInner {
                 needed_meta.saturating_add(radix_bytes),
                 self.cfg.metadata_max_bytes,
             ) {
-                break (radix_guard, parent_radix_node, radix_bytes);
+                break (active, radix_guard, parent_radix_node, radix_bytes);
             }
             drop(parent_radix_node);
             drop(radix_guard);
-            if swept_metadata {
-                self.metrics.metadata_admission_drops.fetch_add(1);
-                return Err(KvError::MetadataExhausted);
+            drop(active);
+            match admission_retries {
+                0 => {
+                    self.run_namespace_retirement_tick();
+                }
+                1 => {
+                    self.sweep_metadata();
+                }
+                _ => {
+                    self.metrics.metadata_admission_drops.fetch_add(1);
+                    return Err(KvError::MetadataExhausted);
+                }
             }
-            self.sweep_metadata();
-            swept_metadata = true;
+            admission_retries += 1;
         };
 
         let mkey = ManifestKey {
             namespace: namespace.to_string(),
+            namespace_generation: generation,
             key_version,
             key_digest: logical_key_digest,
         };
@@ -1419,6 +1524,7 @@ impl KvCoordinatorInner {
                     lease.lease_kind == LeaseKind::Write
                         && lease.holder_session_id == session_id
                         && lease.namespace == namespace
+                        && lease.namespace_generation == generation
                         && lease.slot_ref == vg.slot_ref
                         && lease.slot_generation == vg.slot_generation
                         && lease.quarantine_state == QuarantineState::Active
@@ -1452,6 +1558,8 @@ impl KvCoordinatorInner {
                     layer_group_id: vg.spec.layer_group_id,
                     slab_class: vg.slab_class,
                     payload_bytes: vg.spec.payload_bytes,
+                    namespace: Arc::clone(ns),
+                    namespace_generation: generation,
                     last_accessed_ns: AtomicU64::new(now_ns),
                     clock_ref: AtomicBool::new(true),
                     ever_in_nvme_ring: AtomicBool::new(false),
@@ -1476,6 +1584,7 @@ impl KvCoordinatorInner {
             let new_manifest = Arc::new(BlockManifest {
                 manifest_gen,
                 namespace: namespace.to_string(),
+                namespace_generation: Arc::clone(&active),
                 key_version,
                 key_digest: logical_key_digest,
                 expected_groups,
@@ -1543,11 +1652,23 @@ impl KvCoordinatorInner {
             let mut gc_order = shard.gc_order.lock();
             if let Some(prior) = &prev {
                 gc_order.remove(&prior.manifest_gen);
+                prior
+                    .namespace_generation
+                    .remove(prior.manifest_gen, &self.metrics);
             }
+            active.insert(
+                manifest_gen,
+                mkey.clone(),
+                verified_groups
+                    .iter()
+                    .map(|group| u64::from(group.spec.payload_bytes))
+                    .sum(),
+            );
             gc_order.insert(manifest_gen, mkey);
             (manifest_gen, prev)
         };
         drop(radix_guard);
+        drop(active);
 
         // Supersede any prior manifest and finalize entries that have zero active holds or in-flight I/O.
         // Detached handles are freed strictly outside `entry.state` (`C-04`).
@@ -1637,6 +1758,11 @@ impl KvCoordinatorInner {
                     .into_iter()
                     .filter_map(|generation| {
                         order.remove(&generation).and_then(|key| map.remove(&key))
+                    })
+                    .inspect(|manifest| {
+                        manifest
+                            .namespace_generation
+                            .remove(manifest.manifest_gen, &self.metrics)
                     })
                     .collect::<Vec<_>>()
             };
@@ -1765,7 +1891,7 @@ impl KvCoordinatorInner {
         logical_key_digests: &[[u8; 32]],
     ) -> Result<LeaseBatchReply, KvError> {
         let _ = self.require_arena_mgr()?;
-        let sess_arc = self.resolve_session(peer, session_id, Some(namespace))?;
+        let (sess_arc, ns) = self.resolve_namespace_session(peer, session_id, namespace)?;
         if logical_key_digests.len() > MAX_KV_BATCH_ITEMS {
             return Err(KvError::BatchLimitExceeded);
         }
@@ -1793,6 +1919,7 @@ impl KvCoordinatorInner {
 
         self.maybe_run_post_claim_hook(session_id, client_op_id);
 
+        let active = ns.active.read();
         let now = self.now_mono_ms();
         let now_ns = self.now_mono_ns();
         let expires_at = now.saturating_add(self.cfg.lease_ttl_ms);
@@ -1806,6 +1933,7 @@ impl KvCoordinatorInner {
         for (logical_idx, &digest) in logical_key_digests.iter().enumerate() {
             let mkey = ManifestKey {
                 namespace: namespace.to_string(),
+                namespace_generation: active.id,
                 key_version,
                 key_digest: digest,
             };
@@ -1887,6 +2015,7 @@ impl KvCoordinatorInner {
                     origin_client_op_id: client_op_id,
                     handed_off: false,
                     namespace: namespace.to_string(),
+                    namespace_generation: active.id,
                     slot_ref: ram_handle.slot_ref,
                     slot_generation: ram_handle.generation,
                     slab_class,
@@ -1925,6 +2054,7 @@ impl KvCoordinatorInner {
             }
         }
 
+        drop(active);
         let reply = LeaseBatchReply {
             contiguous_ready_blocks: leased_blocks.len(),
             blocks: leased_blocks,
@@ -3284,8 +3414,14 @@ mod tests {
 
     #[test]
     fn metadata_cap_rejection_and_ttl_quarantine_sweep() {
+        let baseline = TestEnv::new("metacap-baseline", KvOrchestratorConfig::default());
+        baseline
+            .orch
+            .kv_hello(peer(50), 1, "w1", "default")
+            .unwrap();
+        let registration_bytes = baseline.orch.metrics.metadata_bytes.load();
         let tiny_cfg = KvOrchestratorConfig {
-            metadata_max_bytes: 16, // impossibly small -> triggers MetadataExhausted
+            metadata_max_bytes: registration_bytes,
             lease_ttl_ms: 500,
             ..KvOrchestratorConfig::default()
         };
@@ -3576,6 +3712,7 @@ mod tests {
         let orch = &env.orch;
         let worker = peer(82);
         orch.kv_hello(worker, 1, "worker", "default").unwrap();
+        let initial_metadata_bytes = orch.metrics.metadata_bytes.load();
         let slots = orch.kv_alloc(worker, "worker", 1, "default", 0, 2).unwrap();
         let parent = sample_v1_key(0, [0; 32], vec![1, 2]);
         let parent_digest = parent.digest().unwrap();
@@ -3650,7 +3787,7 @@ mod tests {
             resume.send(()).unwrap();
             assert_eq!(pending.join().unwrap(), Err(KvError::ParentMismatch));
         });
-        assert_eq!(orch.metrics.metadata_bytes.load(), 0);
+        assert_eq!(orch.metrics.metadata_bytes.load(), initial_metadata_bytes);
         assert_eq!(orch.class_rings[0].lock().len(), 0);
         assert_eq!(
             orch.kv_abort(worker, "worker", "default", true, &[slots[1].lease_id]),
@@ -3722,6 +3859,539 @@ mod tests {
     }
 
     #[test]
+    fn cutover_during_pinned_commit_preserves_receipts_holds_and_new_radix_scope() {
+        use std::sync::mpsc::sync_channel;
+
+        let env = TestEnv::new("namespace-fence", KvOrchestratorConfig::default());
+        let orch = &env.orch;
+        let worker = peer(41);
+        let consumer = peer(42);
+        let hello = orch.kv_hello(worker, 1, "writer", "default").unwrap();
+        orch.kv_hello(consumer, 1, "reader", "default").unwrap();
+
+        let key = sample_v1_key(0, [0; 32], vec![1, 2]);
+        let digest = key.digest().unwrap();
+        let meta = key.encode_canonical().unwrap();
+        let slots = orch.kv_alloc(worker, "writer", 1, "default", 0, 2).unwrap();
+        let old =
+            write_valid_group_slot(&env.mgr, &slots[0], digest, 0, 1, 2, KvLayout::VllmV1, 11);
+        let receipt = orch
+            .kv_commit(worker, "writer", 2, "default", 1, digest, 1, &meta, &[old])
+            .unwrap();
+        let lease = || {
+            orch.kv_lease(worker, "writer", 3, "default", 1, [0; 32], 0, &[digest])
+                .unwrap()
+        };
+        let held = lease();
+        let hold = &held.blocks[0].groups[0];
+        let snapshot = orch.kv_namespace_info("default").unwrap();
+        assert_eq!(snapshot.boot_epoch_id, hello.boot_epoch_id);
+        assert_eq!(snapshot.manifest_count, 1);
+        assert_eq!(snapshot.logical_payload_bytes, u64::from(old.payload_bytes));
+
+        let child = sample_v1_key(2, digest, vec![3, 4]);
+        let child_id = child.digest().unwrap();
+        let child_meta = child.encode_canonical().unwrap();
+        let pending =
+            write_valid_group_slot(&env.mgr, &slots[1], child_id, 0, 1, 2, KvLayout::VllmV1, 12);
+        let (pinned, reach_validation) = sync_channel(1);
+        let (resume, resume_rx) = sync_channel(1);
+        let resume_rx = Mutex::new(resume_rx);
+        *orch.pinned_validation_hook.lock() = Some(Arc::new(move |_, op| {
+            if op == 4 {
+                pinned.send(()).unwrap();
+                resume_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+        }));
+
+        std::thread::scope(|scope| {
+            let publishing = scope.spawn(|| {
+                orch.kv_commit(
+                    worker,
+                    "writer",
+                    4,
+                    "default",
+                    1,
+                    child_id,
+                    1,
+                    &child_meta,
+                    &[pending],
+                )
+            });
+            reach_validation
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let cutoff = orch
+                .kv_namespace_invalidate(worker, "default", &snapshot.boot_token, 1, "cutoff")
+                .unwrap();
+            assert_eq!((cutoff.previous_generation, cutoff.new_generation), (1, 2));
+            assert_eq!(
+                orch.kv_status("default", &[digest]).unwrap(),
+                vec![crate::KvBlockTierStatus::Miss]
+            );
+            assert_eq!(orch.kv_namespace_info("default").unwrap().manifest_count, 0);
+            assert_eq!(
+                orch.radix_lookup_ready_prefix(
+                    "default",
+                    compute_v1_radix_scope_key(&key),
+                    1,
+                    &[1, 2],
+                    2
+                )
+                .matched_tokens,
+                0
+            );
+            assert_eq!(
+                lease().blocks[0].groups[0].read_lease_id,
+                hold.read_lease_id
+            );
+            let still_held = unsafe {
+                // SAFETY: The read lease is active and has never been released.
+                env.mgr
+                    .verify_slot_kvb1(hold.arena_id, hold.slot_idx, hold.generation)
+            }
+            .unwrap();
+            assert_eq!(still_held.crc32, old.crc32);
+            assert_eq!(
+                orch.kv_recover(worker, "writer", 2).unwrap(),
+                RecoverReply::Committed(receipt)
+            );
+            resume.send(()).unwrap();
+            assert_eq!(publishing.join().unwrap(), Err(KvError::NamespaceChanged));
+        });
+
+        let fresh = orch.kv_alloc(worker, "writer", 5, "default", 0, 1).unwrap();
+        assert_eq!(
+            orch.kv_commit(
+                worker,
+                "writer",
+                6,
+                "default",
+                1,
+                child_id,
+                1,
+                &child_meta,
+                &[write_valid_group_slot(
+                    &env.mgr,
+                    &fresh[0],
+                    child_id,
+                    0,
+                    1,
+                    2,
+                    KvLayout::VllmV1,
+                    13
+                )]
+            ),
+            Err(KvError::ParentMismatch)
+        );
+        let mixed = [
+            write_valid_group_slot(&env.mgr, &slots[1], digest, 0, 2, 2, KvLayout::VllmV1, 14),
+            write_valid_group_slot(&env.mgr, &fresh[0], digest, 1, 2, 2, KvLayout::VllmV1, 15),
+        ];
+        assert_eq!(
+            orch.kv_commit(worker, "writer", 7, "default", 1, digest, 2, &meta, &mixed),
+            Err(KvError::NamespaceChanged)
+        );
+        assert_eq!(
+            orch.kv_abort(worker, "writer", "default", true, &[slots[1].lease_id]),
+            Ok(1)
+        );
+
+        orch.kv_handoff(
+            consumer,
+            "reader",
+            1,
+            "default",
+            "writer",
+            &[hold.read_lease_id],
+        )
+        .unwrap();
+        orch.advance_clock_ms_for_test(orch.cfg.lease_ttl_ms + 1);
+        assert_eq!(orch.sweep_expired_leases(), 2);
+        // Quarantine cannot recycle the handed-off slot. Verified holder death can.
+        assert!(
+            env.mgr
+                .arena(0)
+                .unwrap()
+                .allocator
+                .lock()
+                .slot(hold.slot_idx)
+                .unwrap()
+                .allocation_state
+                != kachedb_shm::SlotAllocationState::Free
+        );
+        assert_eq!(orch.reclaim_dead_session("reader"), 1);
+        assert_eq!(
+            env.mgr
+                .arena(0)
+                .unwrap()
+                .allocator
+                .lock()
+                .slot(hold.slot_idx)
+                .unwrap()
+                .allocation_state,
+            kachedb_shm::SlotAllocationState::Free
+        );
+        assert_eq!(
+            orch.kv_abort(worker, "writer", "default", true, &[fresh[0].lease_id]),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn namespace_retirement_spreads_radix_work_and_preserves_foreign_entries() {
+        let env = TestEnv::new("namespace-budget", KvOrchestratorConfig::default());
+        let orch = &env.orch;
+        let worker = peer(53);
+        let other = peer(54);
+        orch.kv_hello(worker, 1, "target", "default").unwrap();
+        orch.kv_hello(other, 1, "foreign", "foreign").unwrap();
+        // Drive retirement ticks explicitly to inspect the queue mid-pass.
+        orch.shutdown(Duration::from_secs(1));
+
+        let mut foreign = sample_v2_key("foreign");
+        foreign.namespace = "foreign".into();
+        let foreign_digest = foreign.digest().unwrap();
+        let slot = orch.kv_alloc(other, "foreign", 1, "foreign", 0, 1).unwrap();
+        let foreign_group = write_valid_group_slot(
+            &env.mgr,
+            &slot[0],
+            foreign_digest,
+            0,
+            1,
+            1,
+            KvLayout::SglangHiCache,
+            1,
+        );
+        orch.kv_commit(
+            other,
+            "foreign",
+            2,
+            "foreign",
+            2,
+            foreign_digest,
+            1,
+            &foreign.encode_canonical().unwrap(),
+            &[foreign_group],
+        )
+        .unwrap();
+
+        let mut parent = [0; 32];
+        for pos in 0..24 {
+            let key = sample_v1_key(2 * pos, parent, vec![1, 2]);
+            parent = key.digest().unwrap();
+            let slots = orch
+                .kv_alloc(worker, "target", pos * 2 + 1, "default", 0, 1)
+                .unwrap();
+            let spec =
+                write_valid_group_slot(&env.mgr, &slots[0], parent, 0, 1, 2, KvLayout::VllmV1, 1);
+            orch.kv_commit(
+                worker,
+                "target",
+                pos * 2 + 2,
+                "default",
+                1,
+                parent,
+                1,
+                &key.encode_canonical().unwrap(),
+                &[spec],
+            )
+            .unwrap();
+        }
+        let before = orch.kv_namespace_info("default").unwrap();
+        assert_eq!(before.manifest_count, 24);
+        orch.kv_namespace_invalidate(worker, "default", &before.boot_token, 1, "first-cutoff")
+            .unwrap();
+        orch.advance_clock_ms_for_test(100);
+        assert_eq!(orch.metrics.namespace_retirement_pending.load(), 24);
+        assert!(orch.info_kvcache_section().lines().any(|line| {
+            line.strip_prefix("kv_namespace_retirement_oldest_ms:")
+                .and_then(|age| age.parse::<u64>().ok())
+                .is_some_and(|age| age >= 100)
+        }));
+        assert!(orch.run_maintenance_tick());
+        assert!((1..24).contains(&orch.metrics.namespace_retirement_pending.load()));
+
+        let root = sample_v1_key(0, [0; 32], vec![1, 2]);
+        let digest = root.digest().unwrap();
+        let slot = orch
+            .kv_alloc(worker, "target", 49, "default", 0, 1)
+            .unwrap();
+        let spec = write_valid_group_slot(&env.mgr, &slot[0], digest, 0, 1, 2, KvLayout::VllmV1, 2);
+        orch.kv_commit(
+            worker,
+            "target",
+            50,
+            "default",
+            1,
+            digest,
+            1,
+            &root.encode_canonical().unwrap(),
+            &[spec],
+        )
+        .unwrap();
+        orch.kv_namespace_invalidate(worker, "default", &before.boot_token, 2, "second-cutoff")
+            .unwrap();
+        for _ in 0..4 {
+            if !orch.run_maintenance_tick() {
+                break;
+            }
+        }
+        assert_eq!(orch.metrics.namespace_retirement_pending.load(), 0);
+        assert!(
+            orch.info_kvcache_section()
+                .contains("kv_namespace_retirement_oldest_ms:0\r\n")
+        );
+        assert_eq!(orch.radix_index.topology_node_count(), 0);
+        assert_eq!(orch.kv_namespace_info("foreign").unwrap().manifest_count, 1);
+        assert_eq!(
+            orch.kv_status("foreign", &[foreign_digest]).unwrap(),
+            [crate::KvBlockTierStatus::Ram]
+        );
+        assert_eq!(orch.metrics_snapshot().kv_tier2_blocks, 1);
+        assert!(!orch.run_maintenance_tick());
+    }
+
+    #[test]
+    fn namespace_rewarm_near_metadata_cap_prioritizes_retired_manifests() {
+        let writer = peer(73);
+        let commit_page = |env: &TestEnv, session, key: &SglangOpaqueKey, alloc_op| {
+            let orch = &env.orch;
+            let digest = key.digest().unwrap();
+            let namespace = key.namespace.as_str();
+            let slots = orch
+                .kv_alloc(writer, session, alloc_op, namespace, 0, 1)
+                .unwrap();
+            let group = write_valid_group_slot(
+                &env.mgr,
+                &slots[0],
+                digest,
+                0,
+                1,
+                1,
+                KvLayout::SglangHiCache,
+                1,
+            );
+            let result = orch.kv_commit(
+                writer,
+                session,
+                alloc_op + 1,
+                namespace,
+                2,
+                digest,
+                1,
+                &key.encode_canonical().unwrap(),
+                &[group],
+            );
+            if result.is_err() {
+                assert_eq!(
+                    orch.kv_abort(writer, session, namespace, true, &[slots[0].lease_id]),
+                    Ok(1)
+                );
+            }
+            result
+        };
+
+        let pages: Vec<_> = (0..8)
+            .map(|i| sample_v2_key(&format!("page-{i}")))
+            .collect();
+        let mut foreign = sample_v2_key("foreign");
+        foreign.namespace = "foreign".into();
+        let seed = |env: &TestEnv| {
+            // The test controls retirement. Admission can still run a synchronous pass.
+            env.orch.shutdown(Duration::from_secs(1));
+            env.orch.kv_hello(writer, 1, "target", "default").unwrap();
+            env.orch.kv_hello(writer, 1, "foreign", "foreign").unwrap();
+            commit_page(env, "foreign", &foreign, 1).unwrap();
+            for (i, page) in (1..).step_by(2).zip(&pages) {
+                commit_page(env, "target", page, i).unwrap();
+            }
+        };
+        let invalidate = |env: &TestEnv| {
+            let info = env.orch.kv_namespace_info("default").unwrap();
+            env.orch
+                .kv_namespace_invalidate(writer, "default", &info.boot_token, 1, "rewarm")
+                .unwrap();
+        };
+
+        let calibration = TestEnv::new("rewarm-calibration", KvOrchestratorConfig::default());
+        seed(&calibration);
+        invalidate(&calibration);
+        // Allow the generation change itself. The first replacement must free old metadata.
+        let cap = calibration.orch.metrics_snapshot().kv_metadata_bytes;
+        drop(calibration);
+
+        for (tag, pause, pin) in [
+            ("rewarm-priority", false, false),
+            ("rewarm-paused", true, false),
+            ("rewarm-pinned", false, true),
+        ] {
+            let env = TestEnv::new(
+                tag,
+                KvOrchestratorConfig {
+                    metadata_max_bytes: cap,
+                    ..KvOrchestratorConfig::default()
+                },
+            );
+            let orch = &env.orch;
+            seed(&env);
+            let old_leases = if pin {
+                let digests: Vec<_> = pages.iter().map(|key| key.digest().unwrap()).collect();
+                let leased = orch
+                    .kv_lease(writer, "target", 31, "default", 2, [0; 32], 0, &digests)
+                    .unwrap();
+                assert_eq!(leased.blocks.len(), pages.len());
+                leased
+                    .blocks
+                    .iter()
+                    .map(|block| block.groups[0].read_lease_id)
+                    .collect::<Vec<_>>()
+            } else {
+                vec![]
+            };
+            invalidate(&env);
+            assert_eq!(orch.metrics_snapshot().kv_metadata_bytes, cap, "{tag}");
+            assert_eq!(
+                orch.metrics.namespace_retirement_pending.load(),
+                pages.len() as u64
+            );
+
+            let paused = pause.then(|| orch.namespaces.pause_retirement_for_test());
+            let first = commit_page(&env, "target", &pages[0], 33);
+            drop(paused);
+            let drops = u64::from(pause || pin);
+            assert_eq!(
+                orch.metrics_snapshot().kv_metadata_admission_drops,
+                drops,
+                "{tag}"
+            );
+            if pause || pin {
+                assert_eq!(first, Err(KvError::MetadataExhausted), "{tag}");
+                if pause {
+                    // Ordinary GC could not make room. One retirement pass restores capacity.
+                    assert_eq!(
+                        orch.metrics.namespace_retirement_pending.load(),
+                        pages.len() as u64
+                    );
+                    assert!(!orch.run_maintenance_tick());
+                } else {
+                    assert_eq!(orch.metrics.namespace_retirement_pending.load(), 0);
+                    assert_eq!(
+                        orch.kv_release(writer, "target", "default", &old_leases),
+                        Ok(pages.len())
+                    );
+                }
+                commit_page(&env, "target", &pages[0], 35).unwrap();
+            } else {
+                first.unwrap();
+            }
+
+            assert_eq!(orch.metrics.namespace_retirement_pending.load(), 0);
+            let stats = orch.metrics_snapshot();
+            assert_eq!(stats.kv_metadata_admission_drops, drops);
+            assert!(stats.kv_metadata_bytes <= cap);
+            assert_eq!(stats.kv_evictions_ram_total, 0);
+            for (namespace, key) in [("default", &pages[0]), ("foreign", &foreign)] {
+                assert_eq!(
+                    orch.kv_status(namespace, &[key.digest().unwrap()]).unwrap(),
+                    [crate::KvBlockTierStatus::Ram]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn namespace_generation_exhaustion_preserves_current_state() {
+        let env = TestEnv::new("namespace-overflow", KvOrchestratorConfig::default());
+        let orch = &env.orch;
+        let worker = peer(21);
+        orch.kv_hello(worker, 1, "worker", "default").unwrap();
+        let state = orch.namespaces.get("default").unwrap();
+        state.set_empty_generation_for_test(u64::MAX);
+        let before = orch.kv_namespace_info("default").unwrap();
+        let bytes = orch.metrics_snapshot().kv_metadata_bytes;
+
+        let err = orch
+            .kv_namespace_invalidate(worker, "default", &before.boot_token, u64::MAX, "overflow")
+            .unwrap_err();
+        assert_eq!(err, KvError::NamespaceGenerationExhausted);
+        assert_eq!(err.code(), "kv_namespace_generation_exhausted");
+        let after = orch.kv_namespace_info("default").unwrap();
+        assert_eq!(after.generation, u64::MAX);
+        assert_eq!(state.generation(), u64::MAX);
+        assert_eq!(after.boot_token, before.boot_token);
+        assert_eq!(orch.metrics_snapshot().kv_metadata_bytes, bytes);
+        assert_eq!(orch.metrics.namespace_invalidations.load(), 0);
+        assert_eq!(orch.metrics.namespace_retirement_wakes.load(), 0);
+    }
+
+    #[test]
+    fn namespace_cas_cap_and_nonce_are_boot_local() {
+        let cfg = KvOrchestratorConfig {
+            max_namespaces: 1,
+            max_sessions: 2,
+            ..KvOrchestratorConfig::default()
+        };
+        let env = TestEnv::new("namespace-cas", cfg.clone());
+        let orch = &env.orch;
+        let p = peer(21);
+        assert!(matches!(
+            orch.kv_namespace_info("missing"),
+            Err(KvError::NamespaceNotFound)
+        ));
+        orch.kv_hello(p, 1, "first", "retained").unwrap();
+        assert!(matches!(
+            orch.kv_hello(p, 1, "second", "excess"),
+            Err(KvError::NamespaceLimitExceeded)
+        ));
+        orch.kv_hello(p, 1, "second", "retained").unwrap();
+        assert!(matches!(
+            orch.kv_hello(p, 1, "third", "other"),
+            Err(KvError::SessionLimitExceeded)
+        ));
+        let info = orch.kv_namespace_info("retained").unwrap();
+        let race = Barrier::new(2);
+        let counts = std::thread::scope(|scope| {
+            let invalidate = |id| {
+                race.wait();
+                orch.kv_namespace_invalidate(p, "retained", &info.boot_token, 1, id)
+            };
+            let first = scope.spawn(move || invalidate("first"));
+            let second = scope.spawn(move || invalidate("second"));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(counts.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            counts
+                .iter()
+                .filter(|r| matches!(r, Err(KvError::NamespaceConflict)))
+                .count(),
+            1
+        );
+        assert_eq!(orch.kv_namespace_info("retained").unwrap().generation, 2);
+        assert!(
+            orch.info_kvcache_section()
+                .contains("kv_namespaces_registered:1\r\n")
+        );
+
+        // Both coordinators receive the exact same arena epoch, reproducing a
+        // wall-clock collision without depending on process restart timing.
+        let replacement = KvCacheOrchestrator::new(Arc::clone(&env.mgr), cfg);
+        replacement.kv_hello(p, 1, "first", "retained").unwrap();
+        let changed = replacement.kv_namespace_info("retained").unwrap();
+        assert_eq!(changed.boot_epoch_id, info.boot_epoch_id);
+        assert_eq!(changed.generation, 1);
+        assert_ne!(changed.boot_token, info.boot_token);
+        assert!(matches!(
+            replacement.kv_namespace_invalidate(p, "retained", &info.boot_token, 1, "first"),
+            Err(KvError::NamespaceConflict)
+        ));
+    }
+
+    #[test]
     fn kvcommit_rejects_a_write_lease_that_expires_during_validation() {
         let cfg = KvOrchestratorConfig {
             lease_ttl_ms: 10_000,
@@ -3730,6 +4400,7 @@ mod tests {
         let env = TestEnv::new("commit_expired", cfg);
         let worker = peer(81);
         env.orch.kv_hello(worker, 1, "w1", "default").unwrap();
+        let initial_metadata_bytes = env.orch.metrics.metadata_bytes.load();
         let alloc = env.orch.kv_alloc(worker, "w1", 1, "default", 0, 1).unwrap();
         let k0 = sample_v1_key(0, [0; 32], vec![7, 8]);
         let meta = k0.encode_canonical().unwrap();
@@ -3744,7 +4415,10 @@ mod tests {
                 .kv_commit(worker, "w1", 2, "default", 1, digest, 1, &meta, &[group]),
             Err(KvError::InvalidHeader)
         );
-        assert_eq!(env.orch.metrics.metadata_bytes.load(), 0);
+        assert_eq!(
+            env.orch.metrics.metadata_bytes.load(),
+            initial_metadata_bytes
+        );
         assert_eq!(env.orch.metrics.active_leases.load(), 1);
         assert_eq!(
             env.orch.kv_recover(worker, "w1", 2).unwrap(),
@@ -3762,9 +4436,15 @@ mod tests {
             &ParsedManifestMeta::V2(Box::new(SglangOpaqueKey::decode_canonical(&m0).unwrap())),
             1,
         );
+        let baseline = TestEnv::new("metagc-baseline", KvOrchestratorConfig::default());
+        baseline
+            .orch
+            .kv_hello(peer(82), 1, "w1", "default")
+            .unwrap();
+        let registration_bytes = baseline.orch.metrics.metadata_bytes.load();
         // Set cap just large enough for 1 manifest (not 2)
         let cfg = KvOrchestratorConfig {
-            metadata_max_bytes: one_meta + 16,
+            metadata_max_bytes: registration_bytes + one_meta + 16,
             ..KvOrchestratorConfig::default()
         };
         let env = TestEnv::new("metagc", cfg);
@@ -3784,6 +4464,7 @@ mod tests {
         {
             let mkey = ManifestKey {
                 namespace: "default".into(),
+                namespace_generation: 1,
                 key_version: 2,
                 key_digest: d0,
             };
@@ -3843,6 +4524,7 @@ mod tests {
 
         let live_key = ManifestKey {
             namespace: "default".into(),
+            namespace_generation: 1,
             key_version: 2,
             key_digest: digest,
         };
@@ -3869,6 +4551,7 @@ mod tests {
                     Arc::new(BlockManifest {
                         manifest_gen: generation,
                         namespace: mkey.namespace.clone(),
+                        namespace_generation: Arc::clone(&live.namespace_generation),
                         key_version: mkey.key_version,
                         key_digest: mkey.key_digest,
                         expected_groups: entries.len() as u16,
@@ -3902,6 +4585,7 @@ mod tests {
         env.orch.kv_hello(peer(91), 1, "sched", "default").unwrap();
         env.orch.kv_hello(peer(92), 1, "worker", "default").unwrap();
 
+        let registered_bytes = env.orch.metrics.metadata_bytes.load();
         let k0 = sample_v2_key("page-race");
         let m0 = k0.encode_canonical().unwrap();
         let d0 = k0.digest().unwrap();
@@ -3935,7 +4619,7 @@ mod tests {
         // Superseded manifest gen 1 is still read-held, so metadata reflects BOTH live + retired (`F-03`).
         assert_eq!(
             env.orch.metrics_snapshot().kv_metadata_bytes,
-            meta_with_gen1 * 2
+            registered_bytes + 2 * (meta_with_gen1 - registered_bytes)
         );
 
         // Concurrent handoff + release loop: worker releases the handed-off lease and superseded slot + metadata finalize cleanly (`F-01`, `F-03`).

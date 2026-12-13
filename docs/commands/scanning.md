@@ -42,8 +42,8 @@ KacheDB uses **bit-reversed radix counting**:
 
 ### 3. Inline SSO & Overflow Key Storage
 To keep memory density high and cache-line lookups blazing fast:
-- **Keys $\le 40$ Bytes:** Stored directly inside the 64-byte aligned `HashEntry` payload (`inline_key`), avoiding pointer indirection and eliminating secondary heap allocations.
-- **Keys $> 40$ Bytes:** Stored in the shard's `overflow_keys` map, referenced by slot index and automatically purged upon deletion, overwrite, or expiration.
+- **Keys $\le 36$ Bytes:** Stored directly inside the 64-byte aligned `HashEntry` payload (`inline_key`), avoiding pointer indirection and eliminating secondary heap allocations.
+- **Keys $> 36$ Bytes:** Stored in the shard's `overflow_keys` map, referenced by slot index and automatically purged upon deletion, overwrite, or expiration.
 
 ### 4. Zero-Allocation Glob Pattern Matcher
 Pattern filtering via `MATCH` runs on borrowed byte slices (`&[u8]`) without allocating temporary strings or regex engines:
@@ -188,11 +188,13 @@ for field, value in r.hscan_iter("device:metadata"):
 
 ---
 
-## 💾 Snapshot Durability & Recovery (Format V7)
+## 💾 Snapshot Durability & Recovery (Format V8)
 
-Snapshot V7 (`KDB\x07`) stores the original bytes of every key. A zero-length key is an empty key. Distinct keys with the same digest remain independent. Key lengths use 16 bits, so writes accept keys up to 65,535 bytes.
+Snapshot V8 (`KDB\x08`) stores the original bytes and the absolute millisecond expiration deadline for each key. A zero-length key is an empty key. Distinct keys with the same digest remain independent. Key lengths use 16 bits, so writes accept keys up to 65,535 bytes.
 
-V6 snapshots and V5 snapshots with known key bytes can still be loaded. V2–V4 snapshots with KV entries and V5 snapshots with anonymous entries require migration from a source containing the original keys, such as a complete AOF. Startup reports a migration error and preserves the original snapshot.
+Recovery reads V7, V6, and V5 snapshots with known key bytes and converts their second-based KV deadlines to milliseconds. V2–V4 snapshots with KV entries and V5 snapshots with anonymous entries require migration from a source containing the original keys, such as a complete AOF. Startup reports a migration error and preserves the original snapshot.
 
 
 When AOF is enabled, a snapshot stores the generation and highest included AOF sequence. Recovery validates that pair before restoring the snapshot and applies only later log records. An older snapshot paired with a nonempty legacy AOF without a provable base requires migration from a known complete source. See the [AOF configuration and repair procedure](../getting-started/configuration.md#aof-durability-and-repair).
+
+New AOF key records and embedded rewrite bases preserve millisecond deadlines. Recovery also reads existing second-based records and bases. Older server binaries require a compatible backup to roll back after writing the new formats.

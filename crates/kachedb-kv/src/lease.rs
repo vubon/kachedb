@@ -40,6 +40,7 @@ pub struct SlotLease {
     /// `true` once transferred via `KVHANDOFF`.
     pub handed_off: bool,
     pub namespace: String,
+    pub namespace_generation: u64,
     pub slot_ref: RamSlotRef,
     pub slot_generation: u64,
     pub slab_class: KvSlabClass,

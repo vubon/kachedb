@@ -75,7 +75,7 @@ impl<'a> Record<'a> {
     fn reservation_size(&self) -> Option<usize> {
         match self {
             Self::Key { key, max_value } => {
-                (CHECKED_FRAME_OVERHEAD + 5 + key.len()).checked_add(*max_value)
+                (CHECKED_FRAME_OVERHEAD + 9 + key.len()).checked_add(*max_value)
             }
             Self::Batch(pairs) => mset_record_len(pairs),
             Self::Command { wire, deadlines } => deadlines
@@ -95,18 +95,18 @@ impl<'a> Record<'a> {
                     table.with_read_lock_entry(hash_key(key), key, 0, |entry, bytes| {
                         let append_metadata = |payload: &mut Vec<u8>| {
                             payload.push(entry.value_type);
-                            payload.extend_from_slice(&entry.expire_at_secs.to_le_bytes());
+                            payload.extend_from_slice(&entry.expires_at_ms.to_le_bytes());
                         };
                         if entry.value_type == VALUE_TYPE_HASH {
-                            let mut payload = Vec::with_capacity(5 + bytes.len());
+                            let mut payload = Vec::with_capacity(9 + bytes.len());
                             append_metadata(&mut payload);
                             HashSlotFrame::encode_pairs(bytes, &mut payload);
-                            encode_checked_frame(AofOp::Put, key, &payload, now)
+                            encode_checked_frame(AofOp::PutMs, key, &payload, now)
                         } else {
                             encode_checked_frame_with(
-                                AofOp::Put,
+                                AofOp::PutMs,
                                 key,
-                                bytes.len() + 5,
+                                bytes.len() + 9,
                                 now,
                                 |payload| {
                                     append_metadata(payload);
@@ -170,23 +170,24 @@ pub(super) fn execute<'a>(
     output: &mut Vec<u8>,
     table: &ShardedSwissTable,
     pool: &mut SlabPool,
-    now: u32,
+    now_ms: u64,
     vectors: &VectorIndexRegistry,
     wheel: Option<&mut HashedTimingWheel>,
     client: &mut ClientState,
 ) -> Result<bool, NetError> {
+    let now = super::seconds_from_millis(now_ms);
     let record = if needs_commit_fence() && (client.requirepass.is_none() || client.authenticated) {
         Record::for_command(&command, wire, now)
     } else {
         None
     };
     let Some(record) = record else {
-        return Connection::execute_command_full(
+        return Connection::execute_command_at_ms(
             command,
             output,
             table,
             pool,
-            now,
+            now_ms,
             vectors,
             wheel,
             Some(client),
@@ -222,12 +223,12 @@ pub(super) fn execute<'a>(
             encode_error(output, &AdmissionError::Unavailable.to_string());
             return Ok((true, Ok(None)));
         }
-        let keep_alive = Connection::execute_command_full(
+        let keep_alive = Connection::execute_command_at_ms(
             command,
             output,
             table,
             pool,
-            now,
+            now_ms,
             vectors,
             wheel,
             Some(client),

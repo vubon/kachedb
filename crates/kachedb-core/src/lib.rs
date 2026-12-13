@@ -44,3 +44,11 @@ pub use slab::{
     SlabClassType,
 };
 pub use timing_wheel::HashedTimingWheel;
+
+/// Returns the current Unix wall clock in milliseconds.
+pub fn epoch_millis() -> u64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}

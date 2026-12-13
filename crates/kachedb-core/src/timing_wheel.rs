@@ -19,8 +19,8 @@ pub struct ExpireEntry {
     pub key: Option<Box<[u8]>>,
     /// Slab block handle.
     pub slab_block_id: SlabBlockId,
-    /// Absolute expiration timestamp in epoch seconds.
-    pub expire_at_sec: u32,
+    /// Absolute expiration timestamp in epoch milliseconds.
+    pub expires_at_ms: u64,
     /// Generation counter of the slab block when scheduled.
     pub generation: Option<u64>,
 }
@@ -50,13 +50,13 @@ impl HashedTimingWheel {
 
     /// Schedules a key hash and slab slot handle for expiration in O(1) time.
     #[inline(always)]
-    pub fn schedule(&mut self, key_hash: u64, slot_id: SlabBlockId, expire_at_sec: u32) {
+    pub fn schedule(&mut self, key_hash: u64, slot_id: SlabBlockId, expires_at_ms: u64) {
         let generation = crate::registry::get_slot_generation(slot_id);
         self.schedule_entry(ExpireEntry {
             key_hash,
             key: None,
             slab_block_id: slot_id,
-            expire_at_sec,
+            expires_at_ms,
             generation,
         });
     }
@@ -67,20 +67,22 @@ impl HashedTimingWheel {
         key_hash: u64,
         key: &[u8],
         slot_id: SlabBlockId,
-        expire_at_sec: u32,
+        expires_at_ms: u64,
     ) {
         let generation = crate::registry::get_slot_generation(slot_id);
         self.schedule_entry(ExpireEntry {
             key_hash,
             key: Some(key.into()),
             slab_block_id: slot_id,
-            expire_at_sec,
+            expires_at_ms,
             generation,
         });
     }
 
     fn schedule_entry(&mut self, entry: ExpireEntry) {
-        let deadline = u64::from(entry.expire_at_sec);
+        // Round the reclamation bucket up. Reads enforce the exact deadline,
+        // and the wheel never frees a slot before that deadline.
+        let deadline = entry.expires_at_ms.div_ceil(1000);
         let bucket_tick = deadline.clamp(
             self.current_tick_sec,
             self.current_tick_sec + WHEEL_BUCKETS as u64 - 1,
@@ -101,7 +103,7 @@ impl HashedTimingWheel {
         for tick in self.current_tick_sec..end {
             let idx = (tick % WHEEL_BUCKETS as u64) as usize;
             for entry in self.buckets[idx].drain(..) {
-                if entry.expire_at_sec <= now_sec {
+                if entry.expires_at_ms <= now_tick * 1000 {
                     out.push(entry);
                 } else {
                     future.push(entry);
@@ -131,8 +133,8 @@ mod tests {
         let slot1 = SlabBlockId::new(0, 1);
         let slot2 = SlabBlockId::new(0, 2);
 
-        wheel.schedule_key(12345, b"first", slot1, 105);
-        wheel.schedule_key(12345, b"", slot2, 108);
+        wheel.schedule_key(12345, b"first", slot1, 105 * 1000);
+        wheel.schedule_key(12345, b"", slot2, 108 * 1000);
 
         let mut expired = Vec::new();
         wheel.advance_expired_entries(106, &mut expired);
@@ -153,7 +155,7 @@ mod tests {
     fn past_expiry_schedules_at_head() {
         let mut wheel = HashedTimingWheel::new(100);
         let slot = SlabBlockId::new(0, 1);
-        wheel.schedule(99, slot, 90);
+        wheel.schedule(99, slot, 90 * 1000);
 
         let mut expired = Vec::new();
         wheel.advance_expired_entries(101, &mut expired);
@@ -167,7 +169,7 @@ mod tests {
         let slot = SlabBlockId::new(1, 10);
 
         // Schedule an entry with 7,200s (2 hours) TTL
-        wheel.schedule_key(42, b"long-lived", slot, 7200);
+        wheel.schedule_key(42, b"long-lived", slot, 7200 * 1000);
 
         // Advance to 3,599s (the first cycle overflow bucket)
         let mut expired = Vec::new();
@@ -186,7 +188,7 @@ mod tests {
         wheel.advance_expired_entries(7200, &mut expired);
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].key.as_deref(), Some(b"long-lived".as_slice()));
-        assert_eq!(expired[0].expire_at_sec, 7200);
+        assert_eq!(expired[0].expires_at_ms, 7200 * 1000);
     }
 
     #[test]
@@ -196,8 +198,8 @@ mod tests {
         let slot_future = SlabBlockId::new(1, 2);
 
         // Schedule one entry due at 200s and one future entry at 200,000s
-        wheel.schedule_key(1, b"due", slot_due, 200);
-        wheel.schedule_key(2, b"future", slot_future, 200_000);
+        wheel.schedule_key(1, b"due", slot_due, 200 * 1000);
+        wheel.schedule_key(2, b"future", slot_future, 200_000 * 1000);
 
         // Clock jumps from 100 to 100,000s (> 3,600s jump)
         let mut expired = Vec::new();
